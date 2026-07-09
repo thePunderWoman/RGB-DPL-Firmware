@@ -22,6 +22,7 @@
  * - v5.7: Added fifth TopBlocks animation mode
  * - v5.8: Hardened ESP32-S3 build with watchdog, safer timing, and better buffers
  * - v6.0: Added CSL output, LDPL naming, and configurable VCC commands
+ * - v6.1: Added WCB (Wireless Communication Board) ESP-NOW networking
  *
  * VERSION 6.0 CHANGES:
  * - Added dedicated CSL output on GPIO13 with 36 LEDs
@@ -31,6 +32,15 @@
  * - Added VCC configuration commands: VM / VL / RR
  * - Default voltage divider set to 100k / 10k
  * - Default voltage thresholds set to 11.5 / 12.0 / 12.5 / 13.0
+ *
+ * VERSION 6.1 CHANGES:
+ * - Joins a WCB (Wireless Communication Board) ESP-NOW mesh via the WCB_Client
+ *   library, so any WCB peer can drive this controller with the same commands
+ *   as the serial CLI
+ * - Added WCB <oct2> <oct3> <password> <quantity> <deviceID> / WCB OFF command
+ *   to configure networking at runtime (saved to EEPROM, applied on reboot)
+ * - Advertises itself on the mesh as "RGB-DPL" via WDP so it shows up by name
+ *   in ?WDP,LIST / the WCB config tool
  *
  * HARDWARE & PINOUT:
  * - Strip A (8 LEDs, D4):  Bottom white (6) + Large red (2)
@@ -72,6 +82,10 @@
  * BARGRAPH <SPLIT|CLASSIC>
  * TOPBLOCKS <0-4>
  * P0-P4, S0-S7
+ *
+ * --- WCB Networking ---
+ * WCB <OCT2> <OCT3> <PASSWORD> <QUANTITY> <DEVICEID>
+ * WCB OFF
  */
 
 
@@ -83,11 +97,12 @@
 #include <EEPROM.h>
 #include <Wire.h>
 #include <esp_task_wdt.h>
+#include <WCB_Client.h>
 
 // ============================================================================
 // System Configuration Constants
 // ============================================================================
-#define VERSION "6.0.0-ESP32"
+#define VERSION "6.1.0-ESP32"
 #define SYSTEM_VOLTAGE 12
 
 // Watchdog timer (10 seconds)
@@ -232,6 +247,12 @@ struct SystemConfig {
     float limitGreen;
     float limitCharge;
     bool monitorVccEnabled;
+    bool wcbEnabled;
+    uint8_t wcbOct2;
+    uint8_t wcbOct3;
+    char wcbPassword[40];
+    uint8_t wcbQuantity;
+    uint8_t wcbDeviceID;
     uint16_t checksum;
 };
 
@@ -340,6 +361,14 @@ portMUX_TYPE i2cMux = portMUX_INITIALIZER_UNLOCKED;
 volatile uint8_t i2cCommand = 0;
 volatile bool i2cCommandReady = false;
 
+// WCB networking — commands arrive on the ESP-NOW/WiFi task, not loop(), so
+// they're handed off through a single-slot mailbox (same pattern as I2C above)
+// instead of calling processSerialCommand() directly from that task.
+WCB_Client* wcbClient = nullptr;
+portMUX_TYPE wcbMux = portMUX_INITIALIZER_UNLOCKED;
+volatile bool wcbCommandPending = false;
+char wcbCommandBuffer[SERIAL_BUFFER_SIZE];
+
 // ============================================================================
 // Overflow-Safe Timer Class
 // ============================================================================
@@ -420,6 +449,12 @@ bool loadSystemConfig() {
         sysConfig.limitGreen = DEFAULT_LIMIT_GREEN;
         sysConfig.limitCharge = DEFAULT_LIMIT_CHARGE;
         sysConfig.monitorVccEnabled = false;
+        sysConfig.wcbEnabled = false;
+        sysConfig.wcbOct2 = 0;
+        sysConfig.wcbOct3 = 0;
+        sysConfig.wcbPassword[0] = '\0';
+        sysConfig.wcbQuantity = 0;
+        sysConfig.wcbDeviceID = 0;
         return saveSystemConfig();
     }
     
@@ -652,6 +687,22 @@ void processI2CCommand() {
 }
 
 // ============================================================================
+// WCB Networking
+// ============================================================================
+// Called on the ESP-NOW/WiFi task whenever a command arrives from a WCB peer.
+// Just hands the string off to the mailbox — the actual dispatch happens on
+// the main loop via processSerialCommand(), same as local serial input.
+void onWcbCommand(uint8_t senderID, const char* command) {
+    portENTER_CRITICAL(&wcbMux);
+    if (!wcbCommandPending) {
+        strncpy(wcbCommandBuffer, command, sizeof(wcbCommandBuffer) - 1);
+        wcbCommandBuffer[sizeof(wcbCommandBuffer) - 1] = '\0';
+        wcbCommandPending = true;
+    }
+    portEXIT_CRITICAL(&wcbMux);
+}
+
+// ============================================================================
 // Help & Status Display
 // ============================================================================
 void printHelp() {
@@ -700,6 +751,10 @@ void printHelp() {
     Serial.println(F("  CSLBRIGHTNESS <1-100> - CSL relative brightness"));
     Serial.println(F("  BARGRAPH <SPLIT|CLASSIC> - Bargraph style"));
     Serial.println(F("  TOPBLOCKS <0-4>     - 0:Classic 1:Horizontal 2:Paired 3:Chaos 4:Single"));
+
+    Serial.println(ANSI_STYLE_BOLD ANSI_COLOR_YELLOW "\n== WCB NETWORKING ==" ANSI_COLOR_RESET);
+    Serial.println(F("  WCB <OCT2> <OCT3> <PASSWORD> <QTY> <ID> - Configure & enable, reboots to apply"));
+    Serial.println(F("  WCB OFF             - Disable, reboots to apply"));
     Serial.println(F("============================================"));
 }
 
@@ -752,15 +807,33 @@ void printStatus() {
     
     Serial.print(F("Top Blocks: "));
     Serial.println(currentProfile.topBlocksMode);
+
+    Serial.print(F("WCB: "));
+    if (sysConfig.wcbEnabled) {
+        Serial.print(F("ON | oct2/oct3: "));
+        Serial.print(sysConfig.wcbOct2);
+        Serial.print(F("/"));
+        Serial.print(sysConfig.wcbOct3);
+        Serial.print(F(" | ID: "));
+        Serial.print(sysConfig.wcbDeviceID);
+        Serial.print(F(" / "));
+        Serial.print(sysConfig.wcbQuantity);
+        Serial.print(F(" | Client: "));
+        Serial.println(wcbClient ? F("running") : F("not started"));
+    } else {
+        Serial.println(F("OFF"));
+    }
     Serial.println(F("====================="));
 }
 
 // ============================================================================
 // Serial Command Parser
 // ============================================================================
-void processSerialCommand() {
-    // Work directly with serialBuffer to avoid extra copy
-    char* command = strtok(serialBuffer, " ");
+void processSerialCommand(char* cmdBuffer) {
+    // Work directly with cmdBuffer to avoid extra copy. Callers pass either
+    // the local-serial buffer or a WCB-received command, each independent so
+    // one source can never clobber a command the other is mid-parsing.
+    char* command = strtok(cmdBuffer, " ");
     if (command == NULL) return;
     
     // Convert command to uppercase in-place
@@ -1081,7 +1154,59 @@ void processSerialCommand() {
         }
         return;
     }
-    
+
+    // === WCB Networking ===
+    if (strcmp(command, "WCB") == 0) {
+        if (arg1 != NULL && strcmp(arg1, "OFF") == 0) {
+            sysConfig.wcbEnabled = false;
+            if (saveSystemConfig()) {
+                Serial.println(F("WCB disabled. Rebooting to apply..."));
+                delay(200);
+                ESP.restart();
+            } else {
+                Serial.println(F("ERROR: Failed to save config"));
+            }
+            return;
+        }
+
+        char* arg2 = arg1 ? strtok(NULL, " ") : NULL; // oct3
+        char* arg3 = arg2 ? strtok(NULL, " ") : NULL; // password
+        char* arg4 = arg3 ? strtok(NULL, " ") : NULL; // quantity
+        char* arg5 = arg4 ? strtok(NULL, " ") : NULL; // deviceID
+
+        if (arg1 && arg2 && arg3 && arg4 && arg5) {
+            long oct2 = strtol(arg1, NULL, 0);
+            long oct3 = strtol(arg2, NULL, 0);
+            int quantity = atoi(arg4);
+            int deviceId = atoi(arg5);
+
+            if (oct2 >= 0 && oct2 <= 255 && oct3 >= 0 && oct3 <= 255 &&
+                quantity >= 1 && quantity <= WCB_MAX_BOARDS &&
+                deviceId >= 1 && deviceId <= WCB_MAX_BOARDS &&
+                strlen(arg3) < sizeof(sysConfig.wcbPassword)) {
+                sysConfig.wcbOct2 = (uint8_t)oct2;
+                sysConfig.wcbOct3 = (uint8_t)oct3;
+                strncpy(sysConfig.wcbPassword, arg3, sizeof(sysConfig.wcbPassword) - 1);
+                sysConfig.wcbPassword[sizeof(sysConfig.wcbPassword) - 1] = '\0';
+                sysConfig.wcbQuantity = (uint8_t)quantity;
+                sysConfig.wcbDeviceID = (uint8_t)deviceId;
+                sysConfig.wcbEnabled = true;
+                if (saveSystemConfig()) {
+                    Serial.println(F("WCB configured. Rebooting to apply..."));
+                    delay(200);
+                    ESP.restart();
+                } else {
+                    Serial.println(F("ERROR: Failed to save config"));
+                }
+            } else {
+                Serial.println(F("ERROR: Invalid WCB parameters"));
+            }
+        } else {
+            Serial.println(F("ERROR: WCB requires OCT2 OCT3 PASSWORD QUANTITY DEVICEID (or WCB OFF)"));
+        }
+        return;
+    }
+
     // === Panel Modes ===
     if (strcmp(command, "LDPLMODE") == 0 || strcmp(command, "LLMODE") == 0) {
         if (arg1 != NULL) {
@@ -1798,7 +1923,20 @@ void setup() {
     }
 
     currentProfile.voltageMonitorEnabled = sysConfig.monitorVccEnabled;
-    
+
+    // Initialize WCB networking (if configured)
+    if (sysConfig.wcbEnabled) {
+        Serial.println(F("Starting WCB client..."));
+        wcbClient = new WCB_Client(sysConfig.wcbOct2, sysConfig.wcbOct3, sysConfig.wcbPassword,
+                                   sysConfig.wcbQuantity, sysConfig.wcbDeviceID, onWcbCommand);
+        if (wcbClient->begin()) {
+            wcbClient->setIdentity("RGB-DPL", VERSION);
+            Serial.println(F("WCB client online"));
+        } else {
+            Serial.println(F("ERROR: WCB client failed to start"));
+        }
+    }
+
     // Run startup sequence
     startupSequence();
     
@@ -1819,7 +1957,11 @@ void setup() {
 void loop() {
     // Feed watchdog
     esp_task_wdt_reset();
-    
+
+    // Drive WCB heartbeats/offline-detection every iteration, regardless of
+    // what else loop() does below (config mode, waiting for serial, etc.)
+    if (wcbClient) wcbClient->update();
+
     // === Serial Input Handling ===
     if (Serial.available() > 0) {
         isWaitingForCommand = true;
@@ -1831,7 +1973,7 @@ void loop() {
             if (inChar == '\n') {
                 if (serialBufferPos > 0) {
                     serialBuffer[serialBufferPos] = '\0';
-                    processSerialCommand();
+                    processSerialCommand(serialBuffer);
                 }
                 serialBufferPos = 0;
                 memset(serialBuffer, 0, sizeof(serialBuffer));
@@ -1879,7 +2021,23 @@ void loop() {
         if (localI2CCommandReady) {
             processI2CCommand();
         }
-        
+
+        // Process WCB commands (with critical section protection)
+        bool localWcbCommandReady = false;
+        static char localWcbCommand[SERIAL_BUFFER_SIZE];
+        portENTER_CRITICAL(&wcbMux);
+        if (wcbCommandPending) {
+            strncpy(localWcbCommand, wcbCommandBuffer, sizeof(localWcbCommand) - 1);
+            localWcbCommand[sizeof(localWcbCommand) - 1] = '\0';
+            localWcbCommandReady = true;
+            wcbCommandPending = false;
+        }
+        portEXIT_CRITICAL(&wcbMux);
+
+        if (localWcbCommandReady) {
+            processSerialCommand(localWcbCommand);
+        }
+
         // Config mode takes priority
         if (configMode) {
             handleConfigMode();

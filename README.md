@@ -5,6 +5,8 @@ Drives DPL, CBI, LDPL and CSL panels for R2-D2 and other Astromech droids using 
 
 Targets the **ESP32-S3 Mini** (WEMOS LOLIN S3 Mini) and is built with **PlatformIO**.
 
+Can optionally join a [WCB (Wireless Communication Board)](https://github.com/greghulette/Wireless_Communication_Board-WCB) ESP-NOW mesh as a peer, so any WCB board can drive this controller wirelessly with the same commands as the serial CLI.
+
 ---
 
 ## Quick start
@@ -96,6 +98,8 @@ TOPBLOCKS <0-4>
 VM <0|1>     VL <RED YELLOW GREEN CHARGE>     RR <R1 R2>
 
 P0-P4 / S0-S7    Quick commands for personality / scheme
+
+WCB <OCT2> <OCT3> <PASSWORD> <QUANTITY> <DEVICEID>     WCB OFF
 ```
 
 ---
@@ -110,9 +114,32 @@ P0-P4 / S0-S7    Quick commands for personality / scheme
 
 ---
 
+## Wireless (WCB) networking
+
+This controller can join a [WCB](https://github.com/greghulette/Wireless_Communication_Board-WCB) ESP-NOW mesh via the [WCB_Client](https://github.com/greghulette/WCBClient) library, so any other WCB board on the network can send it the same commands listed above (`BRIGHTNESS`, `SCHEME`, `CSLMODE`, etc.) wirelessly instead of over serial.
+
+Configure it with the network credentials from `?WCBM` / `?WCBP` / `?WCBQ` on any existing WCB (or the WCB config tool / online wizard):
+
+```text
+WCB <OCT2> <OCT3> <PASSWORD> <QUANTITY> <DEVICEID>
+```
+
+- `OCT2` / `OCT3` — the two shared MAC octets identifying the network (decimal or `0x` hex)
+- `PASSWORD` — the network password (must match all WCBs)
+- `QUANTITY` — total number of WCBs in the system
+- `DEVICEID` — this device's ID: `1`–`quantity` for a standard slot, or `20` for the out-of-band special slot (requires `?SPECIAL,ON` on the WCBs)
+
+The settings are saved to EEPROM and the board reboots to apply them. Disable networking with `WCB OFF` (also reboots). Once connected, this device advertises itself on the mesh as `RGB-DPL` via WDP, so it shows up by name in `?WDP,LIST` / the config tool.
+
+This takes over the ESP32's WiFi radio (required by ESP-NOW) — the board cannot also run a regular WiFi workload (web server, MQTT, OTA-over-WiFi) at the same time.
+
+---
+
 ## Build status
 
-Compiles cleanly via PlatformIO for `env:lolin_s3_mini` (`espressif32`, `arduino` framework) — flash `~346k / 1310k`, RAM `~22k / 327k` (plenty of headroom).
+Compiles cleanly via PlatformIO for `env:lolin_s3_mini` (the [pioarduino](https://github.com/pioarduino/platform-espressif32) `espressif32` platform fork, `arduino` framework) — flash `~1063k / 1310k` (81%), RAM `~49k / 327k` (15%).
+
+The pioarduino fork is required instead of the official `platformio/espressif32` platform because WCB_Client needs Arduino-ESP32 core 3.x (ESP-IDF 5.x) for the newer ESP-NOW receive-callback API (`esp_now_recv_info_t`); the official platform still bundles core 2.x. Pulling in WiFi/ESP-NOW support also raised flash usage substantially compared to the WCB-free build (was `~346k / 1310k`, 26%) — worth knowing before adding more features.
 
 ## Project structure
 
@@ -132,6 +159,7 @@ RGB-DPL-Firmware/
 
 - **Hardware & firmware:** Printed-Droid
 - **LED control library:** [FastLED](https://github.com/FastLED/FastLED)
+- **Wireless networking library:** [WCB_Client](https://github.com/greghulette/WCBClient) by Greg Hulette
 
 Build and wiring are at your own risk.
 
