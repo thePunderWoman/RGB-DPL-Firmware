@@ -3,19 +3,24 @@
 **Fully addressable RGB LED controller firmware for the Printed-Droid RGB-DPL board.**
 Drives DPL, CBI, LDPL and CSL panels for R2-D2 and other Astromech droids using WS2811 / WS2812 LEDs.
 
+Targets the **ESP32-S3 Mini** (WEMOS LOLIN S3 Mini) and is built with **PlatformIO**.
+
 ---
 
 ## Quick start
 
-1. Pick the firmware variant matching your microcontroller (see folder structure below)
-2. Open the `.ino` sketch in the Arduino IDE
-3. Install the **FastLED** library (3.5.0 or newer)
-4. Configure the board:
-   - **Pro Mini:** Board = `Arduino Nano`, Processor = `ATmega328P`, baud = `57600`
-   - **ESP32-S3:** Board = `LOLIN S3 Mini` (or `ESP32S3 Dev Module`), `USB CDC On Boot` = **Enabled**, baud = `9600`
-5. Click **Upload**
-6. Bridge the `Left Door` and `Right Door` headers (or attach door switches) — otherwise some LED sections stay dark
-7. Open a serial terminal at the right baud rate, line ending **Newline**, and send `BRIGHTNESS 50` → LEDs respond
+1. Install [PlatformIO](https://platformio.org/) (CLI or the VS Code extension)
+2. Plug in the ESP32-S3 Mini over USB
+3. Build and upload:
+   ```sh
+   pio run --target upload
+   ```
+4. Bridge the `Left Door` and `Right Door` headers (or attach door switches) — otherwise some LED sections stay dark
+5. Open a serial monitor at `9600` baud, line ending **Newline**:
+   ```sh
+   pio device monitor
+   ```
+   and send `BRIGHTNESS 50` → LEDs respond
 
 For full setup, hardware wiring, all commands, animations and troubleshooting, see the user manual:
 
@@ -25,32 +30,6 @@ For full setup, hardware wiring, all commands, animations and troubleshooting, s
 | `RGB-DPL_Handbuch_DE.pdf` | German |
 
 ---
-
-## Which sketch to use
-
-| | Pro Mini variant | ESP32-S3 variant |
-|---|---|---|
-| **Folder** | [`RGB_DPL-Nano_ProMini_v5.2/`](RGB_DPL-Nano_ProMini_v5.2/) | [`RGB_DPL-ESP32_S3_Mini_v6.0/`](RGB_DPL-ESP32_S3_Mini_v6.0/) |
-| **Version** | v5.2 | v6.0 |
-| **MCU** | ATmega328P | ESP32-S3 |
-| **LED outputs** | 7 strips, 180 LEDs | 7 strips, 180 LEDs |
-| **Baud rate** | 57600 | 9600 |
-| **LDPL** | yes | yes |
-| **CSL** | yes | yes |
-| **VCC commands** (`VM`, `VL`, `RR`) | yes | yes |
-| **I2C slave** | no, removed to fit on Nano | yes (address 0x20) |
-| **Watchdog** | no | yes (10 s) |
-| **TopBlocks modes** | 2 (RANDOM/CLASSIC) | 5 (0-4) |
-| **Voltage divider default** | 100k / 10k | 100k / 10k |
-| **Headroom** | very tight (98% flash, 89% RAM) | plenty |
-| **Recommended status** | existing Pro Mini hardware | mainline / recommended |
-
-The two sketches are not interchangeable. Use the one that matches your controller.
-
-### Short recommendation
-
-- **Best overall / recommended:** `RGB_DPL-ESP32_S3_Mini_v6.0`
-- **Only choose Pro Mini:** if your hardware is already built around Arduino Nano / Pro Mini
 
 ## Looking for the classic variant?
 
@@ -64,25 +43,23 @@ Repository: https://github.com/PrintedDroid/DPL-VU_and_DPL-Classic
 
 ### LED strips
 
-The same 7 strips on both variants, only the pin assignment differs.
-
-| Strip | LEDs | Pin (Pro Mini / ESP32-S3) | Function | On board / external |
-|:-----:|:----:|---------------------------|----------|---------------------|
-| A | 8 | D2 / IO4 | Bottom White (6) + Red Large (2) | DPL board |
-| B | 28 | D3 / IO5 | VU meter | DPL board |
-| C | 24 | D9 / IO6 | Blue column (6) + bargraph (18) | DPL board |
-| D | 18 | D8 / IO7 | TopBlocks — yellow (9) + green (9) | DPL board |
-| E | 43 | D7 / IO8 | LDPL (Large DataPanel Logics) | external |
-| F | 23 | D6 / IO9 | D-CBI matrix (20) + status (3) | external |
-| G | 36 | D5 / IO13 | CSL (Coin Slot Logics) | external |
+| Strip | LEDs | Pin (ESP32-S3) | Function | On board / external |
+|:-----:|:----:|:---------------:|----------|---------------------|
+| A | 8 | IO4 | Bottom White (6) + Red Large (2) | DPL board |
+| B | 28 | IO5 | VU meter | DPL board |
+| C | 24 | IO6 | Blue column (6) + bargraph (18) | DPL board |
+| D | 18 | IO7 | TopBlocks — yellow (9) + green (9) | DPL board |
+| E | 43 | IO8 | LDPL (Large DataPanel Logics) | external |
+| F | 23 | IO9 | D-CBI matrix (20) + status (3) | external |
+| G | 36 | IO13 | CSL (Coin Slot Logics) | external |
 
 ### Inputs
 
-| Function | Pin (Pro Mini / ESP32-S3) |
-|----------|----------------------------|
-| Left Door switch | A2 (16) / IO10 |
-| Right Door switch | A1 (15) / IO11 |
-| Voltage monitor (ADC) | A0 / IO12 |
+| Function | Pin (ESP32-S3) |
+|----------|:---------------:|
+| Left Door switch | IO10 |
+| Right Door switch | IO11 |
+| Voltage monitor (ADC) | IO12 |
 
 ### Voltage monitor
 
@@ -114,8 +91,7 @@ LDPLMODE <0-3>     LLMODE <0-3>     (alias)
 CBIMODE <0-6>
 CSLMODE <0-7>      CSLSPEED <1-10>     CSLBRIGHTNESS <1-100>
 BARGRAPH <SPLIT|CLASSIC>
-TOPBLOCKS <RANDOM|CLASSIC>     (Pro Mini)
-TOPBLOCKS <0-4>                (ESP32-S3)
+TOPBLOCKS <0-4>
 
 VM <0|1>     VL <RED YELLOW GREEN CHARGE>     RR <R1 R2>
 
@@ -136,23 +112,7 @@ P0-P4 / S0-S7    Quick commands for personality / scheme
 
 ## Build status
 
-Both sketches compile cleanly:
-
-- `RGB_DPL-ESP32_S3_Mini_v6.0` for `esp32:esp32:lolin_s3_mini` — flash `397k / 1310k`, RAM `25k / 327k` (plenty of headroom)
-- `RGB_DPL-Nano_ProMini_v5.2` for `arduino:avr:nano` — flash `30676 / 30720`, RAM `1825 / 2048` (very close to ATmega328P limits, treat as careful test build)
-
----
-
-## Legacy versions
-
-The repository also contains two older firmware revisions for users with already-built systems. These are kept for reference and downgrade safety, but **new builds should use the current sketches above**.
-
-| Folder | Variant | Status | What's different from current |
-|--------|---------|--------|--------------------------------|
-| [`RGB_DPL-Nano_ProMini_v5.1/`](RGB_DPL-Nano_ProMini_v5.1/) | Pro Mini | superseded by v5.2 | no CSL support; has I2C slave (`0x20`); blinking-red low-voltage warning |
-| [`RGB_DPL-ESP32_S3_Mini_v5.8/`](RGB_DPL-ESP32_S3_Mini_v5.8/) | ESP32-S3 | superseded by v6.0 | no CSL support; default voltage divider 220k/33k; default system 24V; baud rate 57600 |
-
-For full migration tips between firmware versions, see the appendix in the user manual.
+Compiles cleanly via PlatformIO for `env:lolin_s3_mini` (`espressif32`, `arduino` framework) — flash `~346k / 1310k`, RAM `~22k / 327k` (plenty of headroom).
 
 ## Project structure
 
@@ -161,25 +121,10 @@ RGB-DPL-Firmware/
   README.md                            (this file)
   RGB-DPL_Manual_EN.pdf                (full user manual, English)
   RGB-DPL_Handbuch_DE.pdf              (full user manual, German)
-
-  RGB_DPL-ESP32_S3_Mini_v6.0/          current ESP32-S3 build (recommended)
-    RGB_DPL-ESP32_S3_Mini_v6.0.ino
-    README.md
-
-  RGB_DPL-Nano_ProMini_v5.2/           current Pro Mini build
-    RGB_DPL-Nano_ProMini_v5.2.ino
-    README.md
-
-  RGB_DPL-ESP32_S3_Mini_v5.8/          legacy ESP32-S3 (no CSL)
-    RGB_DPL-ESP32_S3_Mini_v5.8.ino
-    README.md
-
-  RGB_DPL-Nano_ProMini_v5.1/           legacy Pro Mini (no CSL)
-    RGB_DPL-Nano_ProMini_v5.1.ino
-    README.md
+  platformio.ini                       PlatformIO project configuration
+  src/
+    RGB_DPL-ESP32_S3_Mini_v6.0.ino     main firmware sketch
 ```
-
-Each sketch folder has its own `README.md` with full version-specific details (pin map, command reference, build sizes, Arduino IDE setup).
 
 ---
 
