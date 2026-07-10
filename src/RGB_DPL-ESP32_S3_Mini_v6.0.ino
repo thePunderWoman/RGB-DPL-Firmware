@@ -1891,13 +1891,20 @@ void setup() {
     Serial.println(F("Initializing LED strips..."));
     delay(100);
     
-    FastLED.addLeds<WS2811, DATA_PIN_A, GRB>(leds_a, NUM_LEDS_A);
-    FastLED.addLeds<WS2811, DATA_PIN_B, GRB>(leds_b, NUM_LEDS_B);
-    FastLED.addLeds<WS2811, DATA_PIN_C, GRB>(leds_c, NUM_LEDS_C);
-    FastLED.addLeds<WS2811, DATA_PIN_D, GRB>(leds_d, NUM_LEDS_D);
-    FastLED.addLeds<WS2811, DATA_PIN_E, GRB>(leds_e, NUM_LEDS_E);
-    FastLED.addLeds<WS2811, DATA_PIN_F, GRB>(leds_f, NUM_LEDS_F);
-    FastLED.addLeds<WS2811, DATA_PIN_G, GRB>(leds_g, NUM_LEDS_G);
+    // WS2812B chipset name (not WS2811) is required here: FastLED's ESP32-S3
+    // I2S/LCD_CAM parallel driver (FASTLED_USES_ESP32S3_I2S, see platformio.ini)
+    // only hooks into the WS2812/WS2812B/NEOPIXEL controller class. WS2811 goes
+    // through a separate code path that ignores that macro entirely and falls
+    // back to the RMT driver, which can't hold 7 channels on the S3 (only 4 TX
+    // channels exist). WS2811 and WS2812B share the same 800kHz protocol family
+    // so this is a like-for-like timing swap, not a different chipset.
+    FastLED.addLeds<WS2812B, DATA_PIN_A, GRB>(leds_a, NUM_LEDS_A);
+    FastLED.addLeds<WS2812B, DATA_PIN_B, GRB>(leds_b, NUM_LEDS_B);
+    FastLED.addLeds<WS2812B, DATA_PIN_C, GRB>(leds_c, NUM_LEDS_C);
+    FastLED.addLeds<WS2812B, DATA_PIN_D, GRB>(leds_d, NUM_LEDS_D);
+    FastLED.addLeds<WS2812B, DATA_PIN_E, GRB>(leds_e, NUM_LEDS_E);
+    FastLED.addLeds<WS2812B, DATA_PIN_F, GRB>(leds_f, NUM_LEDS_F);
+    FastLED.addLeds<WS2812B, DATA_PIN_G, GRB>(leds_g, NUM_LEDS_G);
     
     set_max_power_in_volts_and_milliamps(5, 4000);
     
