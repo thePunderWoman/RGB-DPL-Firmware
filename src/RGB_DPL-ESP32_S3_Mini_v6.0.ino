@@ -23,6 +23,8 @@
  * - v5.8: Hardened ESP32-S3 build with watchdog, safer timing, and better buffers
  * - v6.0: Added CSL output, LDPL naming, and configurable VCC commands
  * - v6.1: Added WCB (Wireless Communication Board) ESP-NOW networking
+ * - v6.2: Boots fully dark (no self-test flash); added ALLOFF/ALLON,
+ *   CBIOFF/CBION, DPOFF/DPON blackout commands
  *
  * VERSION 6.0 CHANGES:
  * - Added dedicated CSL output on GPIO13 with 36 LEDs
@@ -63,7 +65,7 @@
  * SERIAL COMMANDS (9600 baud, newline terminated)
  *
  * --- System & Profiles ---
- * CONFIG, EXIT, HELP, STATUS, INFO
+ * CONFIG, EXIT, RESET/REBOOT, SCANSTRIPS, HELP, STATUS, INFO
  * SAVE <1-5>, LOAD <1-5>, DEFAULT <0-5>
  *
  * --- Global Settings ---
@@ -82,6 +84,11 @@
  * BARGRAPH <SPLIT|CLASSIC>
  * TOPBLOCKS <0-4>
  * P0-P4, S0-S7
+ *
+ * --- Blackout ---
+ * ALLOFF, ALLON   (device boots with ALLOFF active; any other command wakes it)
+ * CBIOFF, CBION
+ * DPOFF, DPON     (Data Panel / LDPL)
  *
  * --- WCB Networking ---
  * WCB <OCT2> <OCT3> <PASSWORD> <QUANTITY> <DEVICEID>
@@ -102,7 +109,7 @@
 // ============================================================================
 // System Configuration Constants
 // ============================================================================
-#define VERSION "6.1.0-ESP32"
+#define VERSION "6.2.0-ESP32"
 #define SYSTEM_VOLTAGE 12
 
 // Watchdog timer (10 seconds)
@@ -343,6 +350,24 @@ UserProfile currentProfile;
 SystemConfig sysConfig;
 bool configMode = false;
 CRGB colorTable[SEC_COUNT];
+
+// Blackout state — device boots fully dark (no self-test flash, no animation)
+// and only lights up once a real command is received. Each panel group has
+// its own independent flag (rather than one shared master switch) so CBIOFF/
+// CBION and DPOFF/DPON only ever affect their own panel, never each other or
+// the rest of the display.
+//
+// On this build, "Data Panel" (DPOFF/DPON) = strips A-D — the physical Data
+// Panel door (bottom white/red, VU meter, blue column/bargraph, top yellow/
+// green) — which is why blackoutRest, not blackoutLDPL, is what those
+// commands touch. blackoutRest also covers CSL (strip G), which has no
+// dedicated on/off command of its own; harmless since this build has no CSL
+// panel installed. blackoutLDPL covers strip E (LDPL/"Large Logic"), a
+// separate, currently-unpopulated panel this build doesn't have — it's still
+// wired up (LDPLMODE, ALLOFF/ALLON) for builds that do have it installed.
+bool blackoutCBI = true;
+bool blackoutLDPL = true;
+bool blackoutRest = true;
 
 // Animation state variables
 uint8_t gHue = 0;
@@ -694,12 +719,21 @@ void processI2CCommand() {
 // the main loop via processSerialCommand(), same as local serial input.
 void onWcbCommand(uint8_t senderID, const char* command) {
     portENTER_CRITICAL(&wcbMux);
-    if (!wcbCommandPending) {
+    bool accepted = !wcbCommandPending;
+    if (accepted) {
         strncpy(wcbCommandBuffer, command, sizeof(wcbCommandBuffer) - 1);
         wcbCommandBuffer[sizeof(wcbCommandBuffer) - 1] = '\0';
         wcbCommandPending = true;
     }
     portEXIT_CRITICAL(&wcbMux);
+
+    // Logged outside the critical section — Serial I/O shouldn't run with
+    // interrupts disabled/spinlocked.
+    if (accepted) {
+        Serial.printf("[WCB] Command from WCB%d: %s\n", senderID, command);
+    } else {
+        Serial.printf("[WCB] DROPPED command from WCB%d (mailbox busy): %s\n", senderID, command);
+    }
 }
 
 // ============================================================================
@@ -713,6 +747,8 @@ void printHelp() {
     Serial.println(ANSI_STYLE_BOLD ANSI_COLOR_YELLOW "\n== SYSTEM ==" ANSI_COLOR_RESET);
     Serial.println(F("  CONFIG              - Enter configuration mode"));
     Serial.println(F("  EXIT                - Exit configuration mode"));
+    Serial.println(F("  RESET / REBOOT      - Restart the controller"));
+    Serial.println(F("  SCANSTRIPS          - Light strips A-G solid white, 3s each, to identify wiring"));
     Serial.println(F("  HELP                - Show this help"));
     Serial.println(F("  STATUS              - Display current settings"));
     Serial.println(F("  INFO                - System information & diagnostics"));
@@ -752,6 +788,11 @@ void printHelp() {
     Serial.println(F("  BARGRAPH <SPLIT|CLASSIC> - Bargraph style"));
     Serial.println(F("  TOPBLOCKS <0-4>     - 0:Classic 1:Horizontal 2:Paired 3:Chaos 4:Single"));
 
+    Serial.println(ANSI_STYLE_BOLD ANSI_COLOR_YELLOW "\n== BLACKOUT ==" ANSI_COLOR_RESET);
+    Serial.println(F("  ALLOFF / ALLON      - All panels off/on (boots off; commands wake only the panel(s) they drive)"));
+    Serial.println(F("  CBIOFF / CBION      - CBI matrix off/on"));
+    Serial.println(F("  DPOFF / DPON        - Data panel off/on (strips A-D + CSL)"));
+
     Serial.println(ANSI_STYLE_BOLD ANSI_COLOR_YELLOW "\n== WCB NETWORKING ==" ANSI_COLOR_RESET);
     Serial.println(F("  WCB <OCT2> <OCT3> <PASSWORD> <QTY> <ID> - Configure & enable, reboots to apply"));
     Serial.println(F("  WCB OFF             - Disable, reboots to apply"));
@@ -760,6 +801,9 @@ void printHelp() {
 
 void printStatus() {
     Serial.println(F("\n=== Current Status ==="));
+    Serial.print(F("CBI: ")); Serial.print(blackoutCBI ? F("OFF") : F("ON"));
+    Serial.print(F(" | Data Panel: ")); Serial.print(blackoutRest ? F("OFF") : F("ON"));
+    Serial.print(F(" | LDPL (not installed): ")); Serial.println(blackoutLDPL ? F("OFF") : F("ON"));
     Serial.print(F("Profile: ")); Serial.println(currentProfile.name);
     Serial.print(F("Brightness: ")); Serial.print(currentProfile.brightness);
     Serial.print(F("% | Speed: ")); Serial.print(currentProfile.animSpeed);
@@ -848,7 +892,57 @@ void processSerialCommand(char* cmdBuffer) {
             *p = toupper(*p);
         }
     }
-    
+
+    // Wake only the panel(s) a given command actually drives — CBI, LDPL, and
+    // Rest (the Data Panel — strips A-D, plus CSL/G) are independently
+    // blacked out, so a CBI-only command (e.g. CBIMODE) must never light up
+    // the Data Panel as a side effect, and vice versa. This has to classify
+    // the command by name/target before the real dispatch below runs it, so
+    // the mapping is kept in one place here rather than threaded through
+    // every individual handler.
+    bool wakeCBI = false, wakeLDPL = false, wakeRest = false;
+    if (strcmp(command, "BRIGHTNESS") == 0 || strcmp(command, "SCHEME") == 0 ||
+        strcmp(command, "PERSONALITY") == 0 || strcmp(command, "SEQUENCE") == 0) {
+        // Global: touches colorTable/brightness for every section, or cycles
+        // all three mode groups at once.
+        wakeCBI = wakeLDPL = wakeRest = true;
+    } else if (strcmp(command, "CBIMODE") == 0 || strcmp(command, "CBISPEED") == 0 ||
+               strcmp(command, "VOLTAGE") == 0 || strcmp(command, "VM") == 0 ||
+               strcmp(command, "VL") == 0 || strcmp(command, "RR") == 0) {
+        // VOLTAGE/VM/VL/RR only ever affect the CBI status LEDs (getVCC()).
+        wakeCBI = true;
+    } else if (strcmp(command, "LDPLMODE") == 0 || strcmp(command, "LLMODE") == 0) {
+        wakeLDPL = true;
+    } else if (strcmp(command, "TOPBLOCKS") == 0 || strcmp(command, "BARGRAPH") == 0 ||
+               strcmp(command, "SPEED") == 0 || strcmp(command, "CSLMODE") == 0 ||
+               strcmp(command, "CSLSPEED") == 0 || strcmp(command, "CSLBRIGHTNESS") == 0) {
+        wakeRest = true;
+    } else if (strcmp(command, "COLOR") == 0) {
+        uint8_t section = arg1 ? atoi(arg1) : 255;
+        if (section == SEC_CBI_MATRIX || section == SEC_CBI_STATUS) wakeCBI = true;
+        else if (section == SEC_LDPL) wakeLDPL = true;
+        else wakeRest = true;
+    } else if (strlen(command) == 2) {
+        // Legacy quick keys: L<mode>/C<mode> target one panel; P<n>/S<n>
+        // (personality/scheme) are global like their full-name equivalents.
+        if (command[0] == 'L') wakeLDPL = true;
+        else if (command[0] == 'C') wakeCBI = true;
+        else if (command[0] == 'P' || command[0] == 'S') wakeCBI = wakeLDPL = wakeRest = true;
+    }
+
+    if (wakeCBI && blackoutCBI) {
+        blackoutCBI = false;
+        Serial.println(F("CBI waking from blackout"));
+    }
+    if (wakeLDPL && blackoutLDPL) {
+        blackoutLDPL = false;
+        Serial.println(F("Data panel waking from blackout"));
+    }
+    if (wakeRest && blackoutRest) {
+        blackoutRest = false;
+        Serial.println(F("Other panels waking from blackout"));
+    }
+
     // === System Commands ===
     if (strcmp(command, "CONFIG") == 0) {
         configMode = true;
@@ -863,7 +957,38 @@ void processSerialCommand(char* cmdBuffer) {
         Serial.println(F("<<< Config Mode Exited >>>"));
         return;
     }
-    
+
+    if (strcmp(command, "RESET") == 0 || strcmp(command, "REBOOT") == 0) {
+        Serial.println(F("Resetting..."));
+        delay(200);
+        ESP.restart();
+        return;
+    }
+
+    if (strcmp(command, "SCANSTRIPS") == 0) {
+        Serial.println(F("Scanning strips A-G, 3s each solid white. Watch the board..."));
+        CRGB* stripPtrs[] = {leds_a, leds_b, leds_c, leds_d, leds_e, leds_f, leds_g};
+        const int stripCounts[] = {NUM_LEDS_A, NUM_LEDS_B, NUM_LEDS_C, NUM_LEDS_D,
+                                    NUM_LEDS_E, NUM_LEDS_F, NUM_LEDS_G};
+        const char stripLetters[] = {'A', 'B', 'C', 'D', 'E', 'F', 'G'};
+        for (int s = 0; s < 7; s++) {
+            FastLED.clear();
+            fill_solid(stripPtrs[s], stripCounts[s], CRGB::White);
+            FastLED.show();
+            Serial.print(F("Strip ")); Serial.print(stripLetters[s]);
+            Serial.print(F(" (")); Serial.print(stripCounts[s]);
+            Serial.println(F(" LEDs) is lit now"));
+            Serial.flush();
+            esp_task_wdt_reset();
+            delay(3000);
+            esp_task_wdt_reset();
+        }
+        FastLED.clear();
+        FastLED.show();
+        Serial.println(F("Scan complete."));
+        return;
+    }
+
     if (strcmp(command, "HELP") == 0) {
         printHelp();
         return;
@@ -1042,6 +1167,14 @@ void processSerialCommand(char* cmdBuffer) {
             if (arg2 && arg3 && arg4) {
                 uint8_t section = atoi(arg1);
                 if (section < SEC_COUNT) {
+                    // Seed customColors from whatever is currently on screen
+                    // before switching to CUSTOM, so sections that have never
+                    // been individually set keep their current appearance
+                    // instead of defaulting to black (customColors' memset
+                    // default) the first time CUSTOM is entered.
+                    if (currentProfile.colorScheme != CUSTOM) {
+                        memcpy(currentProfile.customColors, colorTable, sizeof(currentProfile.customColors));
+                    }
                     currentProfile.customColors[section] = CRGB(atoi(arg2), atoi(arg3), atoi(arg4));
                     currentProfile.colorScheme = CUSTOM;
                     applyProfile();
@@ -1315,7 +1448,48 @@ void processSerialCommand(char* cmdBuffer) {
         }
         return;
     }
-    
+
+    // === Blackout Commands ===
+    if (strcmp(command, "ALLOFF") == 0) {
+        blackoutCBI = true;
+        blackoutLDPL = true;
+        blackoutRest = true;
+        Serial.println(F("All panels off"));
+        return;
+    }
+
+    if (strcmp(command, "ALLON") == 0) {
+        blackoutCBI = false;
+        blackoutLDPL = false;
+        blackoutRest = false;
+        Serial.println(F("All panels on"));
+        return;
+    }
+
+    if (strcmp(command, "CBIOFF") == 0) {
+        blackoutCBI = true;
+        Serial.println(F("CBI off"));
+        return;
+    }
+
+    if (strcmp(command, "CBION") == 0) {
+        blackoutCBI = false;
+        Serial.println(F("CBI on"));
+        return;
+    }
+
+    if (strcmp(command, "DPOFF") == 0) {
+        blackoutRest = true;
+        Serial.println(F("Data panel off"));
+        return;
+    }
+
+    if (strcmp(command, "DPON") == 0) {
+        blackoutRest = false;
+        Serial.println(F("Data panel on"));
+        return;
+    }
+
     // === Legacy Quick Commands ===
     if (command[0] == 'L' && strlen(command) == 2) {
         int mode = command[1] - '0';
@@ -1898,18 +2072,31 @@ void setup() {
     // back to the RMT driver, which can't hold 7 channels on the S3 (only 4 TX
     // channels exist). WS2811 and WS2812B share the same 800kHz protocol family
     // so this is a like-for-like timing swap, not a different chipset.
-    FastLED.addLeds<WS2812B, DATA_PIN_A, GRB>(leds_a, NUM_LEDS_A);
-    FastLED.addLeds<WS2812B, DATA_PIN_B, GRB>(leds_b, NUM_LEDS_B);
-    FastLED.addLeds<WS2812B, DATA_PIN_C, GRB>(leds_c, NUM_LEDS_C);
-    FastLED.addLeds<WS2812B, DATA_PIN_D, GRB>(leds_d, NUM_LEDS_D);
-    FastLED.addLeds<WS2812B, DATA_PIN_E, GRB>(leds_e, NUM_LEDS_E);
-    FastLED.addLeds<WS2812B, DATA_PIN_F, GRB>(leds_f, NUM_LEDS_F);
-    FastLED.addLeds<WS2812B, DATA_PIN_G, GRB>(leds_g, NUM_LEDS_G);
-    
+    // Every strip on this build swaps R/B relative to FastLED's GRB default —
+    // confirmed with a COLOR <section> <r> <g> <b> primary-color test on all
+    // 13 sections (every strip A-G). GBR compensates.
+    FastLED.addLeds<WS2812B, DATA_PIN_A, GBR>(leds_a, NUM_LEDS_A);
+    FastLED.addLeds<WS2812B, DATA_PIN_B, GBR>(leds_b, NUM_LEDS_B);
+    FastLED.addLeds<WS2812B, DATA_PIN_C, GBR>(leds_c, NUM_LEDS_C);
+    FastLED.addLeds<WS2812B, DATA_PIN_D, GBR>(leds_d, NUM_LEDS_D);
+    FastLED.addLeds<WS2812B, DATA_PIN_E, GBR>(leds_e, NUM_LEDS_E);
+    FastLED.addLeds<WS2812B, DATA_PIN_F, GBR>(leds_f, NUM_LEDS_F);
+    FastLED.addLeds<WS2812B, DATA_PIN_G, GBR>(leds_g, NUM_LEDS_G);
+
     set_max_power_in_volts_and_milliamps(5, 4000);
-    
+
+    // Drive a real (black) frame the moment the strips are addressable.
+    // Freshly powered WS2812B-style LEDs sit in an undefined state — often
+    // reading as solid white — until the first frame lands. Doing this here,
+    // before config load / WCB init, means that even if something later in
+    // setup() stalls, the strips are already dark instead of stuck showing
+    // that power-on glitch.
+    FastLED.clear();
+    FastLED.show();
+
     // Load configuration
     Serial.println(F("Loading configuration..."));
+    Serial.flush();
     if (!loadSystemConfig()) {
         Serial.println(F("WARNING: System config load failed"));
     }
@@ -1934,6 +2121,7 @@ void setup() {
     // Initialize WCB networking (if configured)
     if (sysConfig.wcbEnabled) {
         Serial.println(F("Starting WCB client..."));
+        Serial.flush();
         wcbClient = new WCB_Client(sysConfig.wcbOct2, sysConfig.wcbOct3, sysConfig.wcbPassword,
                                    sysConfig.wcbQuantity, sysConfig.wcbDeviceID, onWcbCommand);
         if (wcbClient->begin()) {
@@ -1944,12 +2132,15 @@ void setup() {
         }
     }
 
-    // Run startup sequence
-    startupSequence();
-    
+    // Boot dark — no self-test flash. Panels stay off until a command is
+    // received (see blackoutCBI/blackoutLDPL/blackoutRest and the wake check
+    // in processSerialCommand).
+    FastLED.clear();
+    FastLED.show();
+
     // System ready
     Serial.println(F("\n============================================"));
-    Serial.println(F("System ready! Type HELP for commands."));
+    Serial.println(F("System ready (display off). Type HELP for commands."));
     Serial.println(F("============================================\n"));
     
     // Print health info
@@ -2050,7 +2241,7 @@ void loop() {
             handleConfigMode();
             return;
         }
-        
+
         // Sequence mode auto-cycling
         if (currentProfile.sequenceMode && sequenceTimer.ready()) {
             currentProfile.cbiMode = (currentProfile.cbiMode + 1) % 7;
@@ -2078,7 +2269,12 @@ void loop() {
         cslTimer.setInterval(map(currentProfile.cslSpeed, 1, 10, 240, 20));
         
         // === Left Door Panels ===
-        if (digitalRead(LEFT_DOOR_PIN) == LOW) {
+        if (blackoutRest) {
+            fill_solid(leds_a, NUM_LEDS_A, CRGB::Black);
+            fill_solid(leds_b, NUM_LEDS_B, CRGB::Black);
+            fill_solid(leds_c, NUM_LEDS_C, CRGB::Black);
+            fill_solid(leds_d, NUM_LEDS_D, CRGB::Black);
+        } else if (digitalRead(LEFT_DOOR_PIN) == LOW) {
             if (topBlockTimer.ready()) updateTopBlocks();
             if (blueTimer.ready()) updateBlueLEDs();
             if (bargraphTimer.ready()) updateBargraph();
@@ -2094,17 +2290,27 @@ void loop() {
         }
         
         // === Right Door Panel (CBI) ===
-        if (digitalRead(RIGHT_DOOR_PIN) == LOW) {
+        if (blackoutCBI) {
+            fill_solid(leds_f, NUM_LEDS_F, CRGB::Black);
+        } else if (digitalRead(RIGHT_DOOR_PIN) == LOW) {
             if (cbiTimer.ready()) {
                 updateCBILEDs();
             }
         } else {
             fill_solid(leds_f, NUM_LEDS_F, CRGB::Black);
         }
-        
+
         // === LDPL and CSL (always active) ===
-        updateLDPL();
-        if (cslTimer.ready()) updateCSL();
+        if (blackoutLDPL) {
+            fill_solid(leds_e, NUM_LEDS_E, CRGB::Black);
+        } else {
+            updateLDPL();
+        }
+        if (blackoutRest) {
+            fill_solid(leds_g, NUM_LEDS_G, CRGB::Black);
+        } else if (cslTimer.ready()) {
+            updateCSL();
+        }
         
         // Update LEDs
         FastLED.show();
