@@ -25,6 +25,10 @@
  * - v6.1: Added WCB (Wireless Communication Board) ESP-NOW networking
  * - v6.2: Boots fully dark (no self-test flash); added ALLOFF/ALLON,
  *   CBIOFF/CBION, DPOFF/DPON blackout commands
+ * - v6.3: Replaced buggy FastLED S3 I2S driver with time-multiplexed RMT5
+ *   driver; fixed TWDT reconfigure, boot EEPROM writes, WCB RX queue, and
+ *   frame throttling; added CapabilitiesAPI v0.5.0 (board RGBDPL: LIGHT,
+ *   TELEM, PARAM, SYS, CMD templates, BoardLink, I/IW prefixes)
  *
  * VERSION 6.0 CHANGES:
  * - Added dedicated CSL output on GPIO13 with 36 LEDs
@@ -104,12 +108,33 @@
 #include <EEPROM.h>
 #include <Wire.h>
 #include <esp_task_wdt.h>
+#include <esp_system.h>
+#include <esp_random.h>
+#include <freertos/queue.h>
 #include <WCB_Client.h>
+#include <CapabilitiesAPI.h>
+#include <capabilities/board_link.h>
+
+#include "capi_config.h"
+#include "esp32s3_rmt_led.h"
+#include "logic/dpl_capi_commands.h"
+#include "logic/dpl_capi_handlers.h"
+#include "logic/dpl_command_prefix.h"
+
+#if __has_include("build_info.h")
+#include "build_info.h"
+#endif
+#ifndef BUILD_FIRMWARE_SUFFIX
+#define BUILD_FIRMWARE_SUFFIX ""
+#endif
+#ifndef BUILD_FIRMWARE_DATE
+#define BUILD_FIRMWARE_DATE ""
+#endif
 
 // ============================================================================
 // System Configuration Constants
 // ============================================================================
-#define VERSION "6.2.0-ESP32"
+#define VERSION "6.3.0-ESP32"
 #define SYSTEM_VOLTAGE 12
 
 // Watchdog timer (10 seconds)
@@ -117,8 +142,12 @@
 
 // Serial configuration
 #define SERIAL_BAUD 9600
-#define SERIAL_BUFFER_SIZE 64
+#define SERIAL_BUFFER_SIZE 128
 #define SERIAL_TIMEOUT_MS 500
+
+// LED frame rate cap (40 FPS active, 2 Hz idle re-blank)
+#define LED_FRAME_INTERVAL_MS 25
+#define LED_DARK_REFRESH_MS 500
 
 // Animation timing constants
 #define TOPBLOCK_BASE_INTERVAL 200
@@ -336,6 +365,58 @@ const char* const SCHEME_NAMES[] PROGMEM = {
 };
 
 // ============================================================================
+// Reset Reason Diagnostics
+// ============================================================================
+// Captured once at boot, printed to Serial and exposed via INFO. The one way
+// to tell a brownout (power sag — the usual cause of a strip stuck solid
+// white with no serial response, see the LED-init-first comment in setup())
+// apart from a watchdog panic or a normal power-on, after the fact.
+esp_reset_reason_t gBootResetReason;
+
+const __FlashStringHelper* resetReasonString(esp_reset_reason_t reason) {
+    switch (reason) {
+        case ESP_RST_POWERON:  return F("Power-on");
+        case ESP_RST_EXT:      return F("External pin reset");
+        case ESP_RST_SW:       return F("Software reset (RESET/REBOOT command)");
+        case ESP_RST_PANIC:    return F("Panic / exception");
+        case ESP_RST_INT_WDT:  return F("Interrupt watchdog");
+        case ESP_RST_TASK_WDT: return F("Task watchdog (a loop() call hung)");
+        case ESP_RST_WDT:      return F("Other watchdog");
+        case ESP_RST_BROWNOUT: return F("Brownout (power sag under load)");
+        case ESP_RST_SDIO:     return F("SDIO reset");
+        default:                return F("Unknown");
+    }
+}
+
+const char* resetReasonShort(esp_reset_reason_t reason) {
+    switch (reason) {
+        case ESP_RST_POWERON:  return "Power-on";
+        case ESP_RST_EXT:      return "External reset";
+        case ESP_RST_SW:       return "Software reset";
+        case ESP_RST_PANIC:    return "Panic/exception";
+        case ESP_RST_INT_WDT:  return "Interrupt WDT";
+        case ESP_RST_TASK_WDT: return "Task WDT";
+        case ESP_RST_WDT:      return "Other WDT";
+        case ESP_RST_BROWNOUT: return "Brownout";
+        case ESP_RST_SDIO:     return "SDIO reset";
+        default:               return "Unknown";
+    }
+}
+
+bool resetReasonIsWarning(esp_reset_reason_t reason) {
+    switch (reason) {
+        case ESP_RST_PANIC:
+        case ESP_RST_INT_WDT:
+        case ESP_RST_TASK_WDT:
+        case ESP_RST_WDT:
+        case ESP_RST_BROWNOUT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// ============================================================================
 // Global Variables & Objects
 // ============================================================================
 CRGB leds_a[NUM_LEDS_A];
@@ -368,6 +449,7 @@ CRGB colorTable[SEC_COUNT];
 bool blackoutCBI = true;
 bool blackoutLDPL = true;
 bool blackoutRest = true;
+bool blackoutCSL = true;
 
 // Animation state variables
 uint8_t gHue = 0;
@@ -387,12 +469,39 @@ volatile uint8_t i2cCommand = 0;
 volatile bool i2cCommandReady = false;
 
 // WCB networking — commands arrive on the ESP-NOW/WiFi task, not loop(), so
-// they're handed off through a single-slot mailbox (same pattern as I2C above)
-// instead of calling processSerialCommand() directly from that task.
+// they're pushed into a FreeRTOS queue and drained on loopTask.
+struct WcbRxItem {
+    uint8_t senderID;
+    char command[SERIAL_BUFFER_SIZE];
+};
 WCB_Client* wcbClient = nullptr;
-portMUX_TYPE wcbMux = portMUX_INITIALIZER_UNLOCKED;
-volatile bool wcbCommandPending = false;
-char wcbCommandBuffer[SERIAL_BUFFER_SIZE];
+QueueHandle_t wcbRxQueue = nullptr;
+static const UBaseType_t WCB_RX_QUEUE_DEPTH = 8;
+
+// CapabilitiesAPI (CAPI) — served on both USB Serial and WCB mesh.
+static const uint8_t kCapiSerialOrigin = 0;
+capabilities::Board* capiBoard = nullptr;
+capabilities::BoardLink* capiLink = nullptr;
+static uint32_t lastMeshCapiSendMs = 0;
+static const uint32_t kMeshCapiSpacingMs = 10;
+uint8_t activeProfileSlot = 0;
+bool pendingReboot = false;
+uint32_t rebootAtMs = 0;
+
+// EEPROM availability flag (false if EEPROM.begin() failed; runs in RAM).
+bool eepromReady = false;
+
+// LED refresh throttling state.
+bool wasAllDark = true;
+uint32_t lastLedShowMs = 0;
+
+inline void markSettingsChanged() {
+    if (capiBoard) capiBoard->settingsChanged();
+}
+
+inline void markSettingsSaved() {
+    if (capiBoard) capiBoard->settingsSaved();
+}
 
 // ============================================================================
 // Overflow-Safe Timer Class
@@ -455,6 +564,9 @@ uint16_t calculateChecksum(void* data, size_t size) {
 }
 
 bool saveSystemConfig() {
+    if (!eepromReady) {
+        return false;
+    }
     sysConfig.checksum = calculateChecksum(&sysConfig, sizeof(SystemConfig));
     EEPROM.put(EEPROM_SYS_ADDR, sysConfig);
     return EEPROM.commit();
@@ -466,7 +578,7 @@ bool loadSystemConfig() {
     if (sysConfig.checksum != calculateChecksum(&sysConfig, sizeof(SystemConfig))) {
         Serial.println(F("System config invalid, initializing defaults"));
         sysConfig.defaultProfile = 0;
-        sysConfig.bootCount = 0;
+        sysConfig.bootCount = 1;
         sysConfig.voltageR1 = DEFAULT_VOLTAGE_R1;
         sysConfig.voltageR2 = DEFAULT_VOLTAGE_R2;
         sysConfig.limitRed = DEFAULT_LIMIT_RED;
@@ -482,9 +594,10 @@ bool loadSystemConfig() {
         sysConfig.wcbDeviceID = 0;
         return saveSystemConfig();
     }
-    
-    sysConfig.bootCount++;
-    return saveSystemConfig();
+
+    // Do not write EEPROM on normal valid boot: avoids flash wear and brownout
+    // corruption risk during power-up.
+    return true;
 }
 
 // Forward declarations
@@ -501,8 +614,36 @@ bool loadProfile(uint8_t profileNum) {
     EEPROM.get(EEPROM_PROFILE_ADDR(profileNum), temp);
     
     if (temp.checksum == calculateChecksum(&temp, sizeof(UserProfile))) {
+        ProfileBounds bounds = {
+            temp.brightness,
+            temp.animSpeed,
+            temp.cbiSpeed,
+            temp.colorScheme,
+            temp.personality,
+            temp.ldplMode,
+            temp.cbiMode,
+            temp.cslMode,
+            temp.topBlocksMode,
+            temp.cslSpeed,
+            temp.cslBrightness
+        };
+        clampProfileBounds(bounds, SCHEME_COUNT, PERS_COUNT, TOPBLOCKS_MODE_COUNT);
+        temp.brightness = bounds.brightness;
+        temp.animSpeed = bounds.animSpeed;
+        temp.cbiSpeed = bounds.cbiSpeed;
+        temp.colorScheme = bounds.colorScheme;
+        temp.personality = bounds.personality;
+        temp.ldplMode = bounds.ldplMode;
+        temp.cbiMode = bounds.cbiMode;
+        temp.cslMode = bounds.cslMode;
+        temp.topBlocksMode = bounds.topBlocksMode;
+        temp.cslSpeed = bounds.cslSpeed;
+        temp.cslBrightness = bounds.cslBrightness;
+        temp.name[sizeof(temp.name) - 1] = '\0';
+
         currentProfile = temp;
         currentProfile.voltageMonitorEnabled = sysConfig.monitorVccEnabled;
+        activeProfileSlot = profileNum;
         applyProfile();
         Serial.print(F("Loaded profile "));
         Serial.println(profileNum + 1);
@@ -520,11 +661,17 @@ bool saveProfile(uint8_t profileNum) {
         Serial.println(F("ERROR: Invalid profile number"));
         return false;
     }
+    if (!eepromReady) {
+        Serial.println(F("ERROR: EEPROM unavailable"));
+        return false;
+    }
     
     currentProfile.checksum = calculateChecksum(&currentProfile, sizeof(UserProfile));
     EEPROM.put(EEPROM_PROFILE_ADDR(profileNum), currentProfile);
     
     if (EEPROM.commit()) {
+        activeProfileSlot = profileNum;
+        markSettingsSaved();
         Serial.print(F("Saved to profile "));
         Serial.println(profileNum + 1);
         return true;
@@ -712,29 +859,263 @@ void processI2CCommand() {
 }
 
 // ============================================================================
-// WCB Networking
+// WCB Networking & CapabilitiesAPI Sink
 // ============================================================================
 // Called on the ESP-NOW/WiFi task whenever a command arrives from a WCB peer.
-// Just hands the string off to the mailbox — the actual dispatch happens on
-// the main loop via processSerialCommand(), same as local serial input.
+// Keep this minimal: no Serial I/O, no blocking — enqueue for loopTask.
 void onWcbCommand(uint8_t senderID, const char* command) {
-    portENTER_CRITICAL(&wcbMux);
-    bool accepted = !wcbCommandPending;
-    if (accepted) {
-        strncpy(wcbCommandBuffer, command, sizeof(wcbCommandBuffer) - 1);
-        wcbCommandBuffer[sizeof(wcbCommandBuffer) - 1] = '\0';
-        wcbCommandPending = true;
+    if (wcbRxQueue == nullptr || command == nullptr) {
+        return;
     }
-    portEXIT_CRITICAL(&wcbMux);
 
-    // Logged outside the critical section — Serial I/O shouldn't run with
-    // interrupts disabled/spinlocked.
-    if (accepted) {
-        Serial.printf("[WCB] Command from WCB%d: %s\n", senderID, command);
-    } else {
-        Serial.printf("[WCB] DROPPED command from WCB%d (mailbox busy): %s\n", senderID, command);
+    size_t len = strlen(command);
+    while (len > 0 && (command[len - 1] == '\r' || command[len - 1] == '\n')) {
+        len--;
     }
+    if (len == 0) {
+        return;
+    }
+
+    WcbRxItem item;
+    item.senderID = senderID;
+    if (len >= sizeof(item.command)) {
+        len = sizeof(item.command) - 1;
+    }
+    memcpy(item.command, command, len);
+    item.command[len] = '\0';
+    xQueueSend(wcbRxQueue, &item, 0);
 }
+
+float readBatteryVolts() {
+    int rawValue = analogRead(ANALOG_INPUT);
+    float vout = (rawValue * ADC_REFERENCE_VOLTAGE) / ADC_MAX_VALUE;
+    float divider = sysConfig.voltageR2 / (sysConfig.voltageR1 + sysConfig.voltageR2);
+    if (divider <= 0.0f) return 0.0f;
+    return vout / divider;
+}
+
+class FirmwareCapiIO : public DplCapiIO {
+public:
+    bool isZoneOn(uint8_t zone) const override {
+        switch (zone) {
+            case kZoneDataPanel: return !blackoutRest;
+            case kZoneCbi:       return !blackoutCBI;
+            case kZoneLdpl:      return !blackoutLDPL;
+            case kZoneCsl:       return !blackoutCSL;
+            default:             return false;
+        }
+    }
+
+    void setZonePower(uint8_t zone, bool on) override {
+        switch (zone) {
+            case kZoneDataPanel: blackoutRest = !on; break;
+            case kZoneCbi:       blackoutCBI = !on; break;
+            case kZoneLdpl:      blackoutLDPL = !on; break;
+            case kZoneCsl:       blackoutCSL = !on; break;
+            default:             break;
+        }
+    }
+
+    uint8_t masterBrightness() const override { return currentProfile.brightness; }
+    void setMasterBrightness(uint8_t pct) override {
+        currentProfile.brightness = clampU8(pct, 1, 100);
+        applyProfile();
+    }
+
+    uint8_t cslBrightness() const override { return currentProfile.cslBrightness; }
+    void setCslBrightness(uint8_t pct) override {
+        currentProfile.cslBrightness = clampU8(pct, 1, 100);
+    }
+
+    uint32_t zoneColorRgb(uint8_t zone) const override {
+        LEDSection sec = zoneSection(zone);
+        const CRGB& c = colorTable[sec];
+        return (static_cast<uint32_t>(c.r) << 16) |
+               (static_cast<uint32_t>(c.g) << 8) |
+               static_cast<uint32_t>(c.b);
+    }
+
+    void setZoneColorRgb(uint8_t zone, uint32_t rgb) override {
+        LEDSection sec = zoneSection(zone);
+        if (currentProfile.colorScheme != CUSTOM) {
+            memcpy(currentProfile.customColors, colorTable, sizeof(currentProfile.customColors));
+        }
+        currentProfile.customColors[sec] = CRGB(
+            static_cast<uint8_t>((rgb >> 16) & 0xFF),
+            static_cast<uint8_t>((rgb >> 8) & 0xFF),
+            static_cast<uint8_t>(rgb & 0xFF));
+        currentProfile.colorScheme = CUSTOM;
+        applyProfile();
+    }
+
+    uint8_t topBlocksMode() const override { return currentProfile.topBlocksMode; }
+    void setTopBlocksMode(uint8_t mode) override {
+        if (mode < TOPBLOCKS_MODE_COUNT) currentProfile.topBlocksMode = mode;
+    }
+
+    uint8_t cbiMode() const override { return currentProfile.cbiMode; }
+    void setCbiMode(uint8_t mode) override {
+        if (mode <= 6) currentProfile.cbiMode = mode;
+    }
+
+    uint8_t ldplMode() const override { return currentProfile.ldplMode; }
+    void setLdplMode(uint8_t mode) override {
+        if (mode <= 3) currentProfile.ldplMode = mode;
+    }
+
+    uint8_t cslMode() const override { return currentProfile.cslMode; }
+    void setCslMode(uint8_t mode) override {
+        if (mode <= 7) currentProfile.cslMode = mode;
+    }
+
+    uint8_t colorScheme() const override { return currentProfile.colorScheme; }
+    void setColorScheme(uint8_t scheme) override {
+        if (scheme < SCHEME_COUNT) {
+            currentProfile.colorScheme = scheme;
+            applyProfile();
+        }
+    }
+
+    uint8_t personality() const override { return currentProfile.personality; }
+    void setPersonality(uint8_t pers) override {
+        if (pers < PERS_COUNT) {
+            currentProfile.personality = pers;
+            applyProfile();
+        }
+    }
+
+    uint8_t animSpeed() const override { return currentProfile.animSpeed; }
+    void setAnimSpeed(uint8_t speed) override { currentProfile.animSpeed = clampU8(speed, 1, 10); }
+
+    uint8_t cbiSpeed() const override { return currentProfile.cbiSpeed; }
+    void setCbiSpeed(uint8_t speed) override { currentProfile.cbiSpeed = clampU8(speed, 1, 10); }
+
+    uint8_t cslSpeed() const override { return currentProfile.cslSpeed; }
+    void setCslSpeed(uint8_t speed) override { currentProfile.cslSpeed = clampU8(speed, 1, 10); }
+
+    bool bargraphSplit() const override { return currentProfile.bargraphSplit; }
+    void setBargraphSplit(bool split) override { currentProfile.bargraphSplit = split; }
+
+    bool sequenceMode() const override { return currentProfile.sequenceMode; }
+    void setSequenceMode(bool on) override { currentProfile.sequenceMode = on; }
+
+    bool voltageMonitorEnabled() const override { return currentProfile.voltageMonitorEnabled; }
+    void setVoltageMonitorEnabled(bool on) override {
+        currentProfile.voltageMonitorEnabled = on;
+        sysConfig.monitorVccEnabled = on;
+    }
+
+    uint8_t defaultProfile() const override { return sysConfig.defaultProfile; }
+    void setDefaultProfile(uint8_t slot) override {
+        if (slot <= 5) sysConfig.defaultProfile = slot;
+    }
+
+    int32_t voltageLimitMv(uint8_t which) const override {
+        switch (which) {
+            case kLimitRed:    return static_cast<int32_t>(sysConfig.limitRed * 1000.0f + 0.5f);
+            case kLimitYellow: return static_cast<int32_t>(sysConfig.limitYellow * 1000.0f + 0.5f);
+            case kLimitGreen:  return static_cast<int32_t>(sysConfig.limitGreen * 1000.0f + 0.5f);
+            case kLimitCharge: return static_cast<int32_t>(sysConfig.limitCharge * 1000.0f + 0.5f);
+            default:           return 0;
+        }
+    }
+
+    void setVoltageLimitMv(uint8_t which, int32_t mv) override {
+        float volts = static_cast<float>(mv) / 1000.0f;
+        switch (which) {
+            case kLimitRed:    sysConfig.limitRed = volts; break;
+            case kLimitYellow: sysConfig.limitYellow = volts; break;
+            case kLimitGreen:  sysConfig.limitGreen = volts; break;
+            case kLimitCharge: sysConfig.limitCharge = volts; break;
+            default:           break;
+        }
+    }
+
+    float batteryVolts() const override { return readBatteryVolts(); }
+    bool leftDoorOpen() const override { return digitalRead(LEFT_DOOR_PIN) == LOW; }
+    bool rightDoorOpen() const override { return digitalRead(RIGHT_DOOR_PIN) == LOW; }
+    uint32_t freeHeapBytes() const override { return ESP.getFreeHeap(); }
+    const char* resetReasonText() const override { return resetReasonShort(gBootResetReason); }
+    bool resetReasonWarning() const override { return resetReasonIsWarning(gBootResetReason); }
+
+    bool saveAll() override {
+        bool sysOk = saveSystemConfig();
+        bool profOk = saveProfile(activeProfileSlot);
+        return sysOk && profOk;
+    }
+
+    void resetDefaults() override {
+        sysConfig.limitRed = DEFAULT_LIMIT_RED;
+        sysConfig.limitYellow = DEFAULT_LIMIT_YELLOW;
+        sysConfig.limitGreen = DEFAULT_LIMIT_GREEN;
+        sysConfig.limitCharge = DEFAULT_LIMIT_CHARGE;
+        sysConfig.monitorVccEnabled = false;
+        sysConfig.defaultProfile = 0;
+        initDefaultProfile();
+    }
+
+    void stopAll() override {
+        blackoutCBI = true;
+        blackoutLDPL = true;
+        blackoutRest = true;
+        blackoutCSL = true;
+    }
+
+    void scheduleReboot() override {
+        pendingReboot = true;
+        rebootAtMs = millis() + 200;
+    }
+
+private:
+    static LEDSection zoneSection(uint8_t zone) {
+        switch (zone) {
+            case kZoneCbi:  return SEC_CBI_MATRIX;
+            case kZoneLdpl: return SEC_LDPL;
+            case kZoneCsl:  return SEC_CSL;
+            default:        return SEC_TOP_YELLOW;
+        }
+    }
+};
+
+class FirmwareCapiSink : public capabilities::BoardLinkSink {
+public:
+    uint32_t nowMs() override { return millis(); }
+
+    bool canSend(uint8_t origin) override {
+        if (origin == kCapiSerialOrigin) {
+            return Serial.availableForWrite() >= static_cast<int>(capabilities::kReplyBufferSize) + 2;
+        }
+        return wcbClient != nullptr && (millis() - lastMeshCapiSendMs) >= kMeshCapiSpacingMs;
+    }
+
+    void send(uint8_t origin, const char* line, size_t size) override {
+        if (origin == kCapiSerialOrigin) {
+            Serial.write(reinterpret_cast<const uint8_t*>(line), size);
+            Serial.write('\n');
+            return;
+        }
+        if (wcbClient == nullptr || size > capabilities::kMaxReplyLength) {
+            return;
+        }
+        char buf[capabilities::kReplyBufferSize];
+        memcpy(buf, line, size);
+        buf[size] = '\0';
+        lastMeshCapiSendMs = millis();
+        wcbClient->send(origin, buf);
+    }
+
+    uint16_t rollCallDelay() override {
+        return static_cast<uint16_t>(esp_random() % 251);
+    }
+};
+
+FirmwareCapiIO capiIO;
+FirmwareCapiSink capiSink;
+DplCommands dplCommands;
+DplLightHandler dplLights(capiIO);
+DplTelemHandler dplTelem(capiIO);
+DplParamHandler dplParams(capiIO);
+DplSystemHandler dplSystem(capiIO);
 
 // ============================================================================
 // Help & Status Display
@@ -877,6 +1258,7 @@ void processSerialCommand(char* cmdBuffer) {
     // Work directly with cmdBuffer to avoid extra copy. Callers pass either
     // the local-serial buffer or a WCB-received command, each independent so
     // one source can never clobber a command the other is mid-parsing.
+    cmdBuffer = stripDplPrefix(cmdBuffer);
     char* command = strtok(cmdBuffer, " ");
     if (command == NULL) return;
     
@@ -900,12 +1282,12 @@ void processSerialCommand(char* cmdBuffer) {
     // the command by name/target before the real dispatch below runs it, so
     // the mapping is kept in one place here rather than threaded through
     // every individual handler.
-    bool wakeCBI = false, wakeLDPL = false, wakeRest = false;
+    bool wakeCBI = false, wakeLDPL = false, wakeRest = false, wakeCSL = false;
     if (strcmp(command, "BRIGHTNESS") == 0 || strcmp(command, "SCHEME") == 0 ||
         strcmp(command, "PERSONALITY") == 0 || strcmp(command, "SEQUENCE") == 0) {
         // Global: touches colorTable/brightness for every section, or cycles
-        // all three mode groups at once.
-        wakeCBI = wakeLDPL = wakeRest = true;
+        // all mode groups at once.
+        wakeCBI = wakeLDPL = wakeRest = wakeCSL = true;
     } else if (strcmp(command, "CBIMODE") == 0 || strcmp(command, "CBISPEED") == 0 ||
                strcmp(command, "VOLTAGE") == 0 || strcmp(command, "VM") == 0 ||
                strcmp(command, "VL") == 0 || strcmp(command, "RR") == 0) {
@@ -913,21 +1295,24 @@ void processSerialCommand(char* cmdBuffer) {
         wakeCBI = true;
     } else if (strcmp(command, "LDPLMODE") == 0 || strcmp(command, "LLMODE") == 0) {
         wakeLDPL = true;
+    } else if (strcmp(command, "CSLMODE") == 0 || strcmp(command, "CSLSPEED") == 0 ||
+               strcmp(command, "CSLBRIGHTNESS") == 0) {
+        wakeCSL = true;
     } else if (strcmp(command, "TOPBLOCKS") == 0 || strcmp(command, "BARGRAPH") == 0 ||
-               strcmp(command, "SPEED") == 0 || strcmp(command, "CSLMODE") == 0 ||
-               strcmp(command, "CSLSPEED") == 0 || strcmp(command, "CSLBRIGHTNESS") == 0) {
+               strcmp(command, "SPEED") == 0) {
         wakeRest = true;
     } else if (strcmp(command, "COLOR") == 0) {
         uint8_t section = arg1 ? atoi(arg1) : 255;
         if (section == SEC_CBI_MATRIX || section == SEC_CBI_STATUS) wakeCBI = true;
         else if (section == SEC_LDPL) wakeLDPL = true;
+        else if (section == SEC_CSL) wakeCSL = true;
         else wakeRest = true;
     } else if (strlen(command) == 2) {
         // Legacy quick keys: L<mode>/C<mode> target one panel; P<n>/S<n>
         // (personality/scheme) are global like their full-name equivalents.
         if (command[0] == 'L') wakeLDPL = true;
         else if (command[0] == 'C') wakeCBI = true;
-        else if (command[0] == 'P' || command[0] == 'S') wakeCBI = wakeLDPL = wakeRest = true;
+        else if (command[0] == 'P' || command[0] == 'S') wakeCBI = wakeLDPL = wakeRest = wakeCSL = true;
     }
 
     if (wakeCBI && blackoutCBI) {
@@ -941,6 +1326,10 @@ void processSerialCommand(char* cmdBuffer) {
     if (wakeRest && blackoutRest) {
         blackoutRest = false;
         Serial.println(F("Other panels waking from blackout"));
+    }
+    if (wakeCSL && blackoutCSL) {
+        blackoutCSL = false;
+        Serial.println(F("CSL waking from blackout"));
     }
 
     // === System Commands ===
@@ -1002,9 +1391,12 @@ void processSerialCommand(char* cmdBuffer) {
     if (strcmp(command, "INFO") == 0) {
         Serial.println(F("\n=== System Information ==="));
         Serial.print(F("Version: ")); Serial.println(VERSION);
+        Serial.print(F("CAPI Board ID: ")); Serial.println(CAPI_BOARD_ID);
+        Serial.print(F("CAPI Firmware: ")); Serial.println(VERSION BUILD_FIRMWARE_SUFFIX);
         Serial.print(F("Free Heap: ")); Serial.print(ESP.getFreeHeap()); Serial.println(F(" bytes"));
         Serial.print(F("Total LEDs: ")); Serial.println(TOTAL_LEDS);
         Serial.print(F("Boot Count: ")); Serial.println(sysConfig.bootCount);
+        Serial.print(F("Last Reset Reason: ")); Serial.println(resetReasonString(gBootResetReason));
         Serial.print(F("R1/R2: "));
         Serial.print(sysConfig.voltageR1, 0);
         Serial.print(F("/"));
@@ -1034,7 +1426,9 @@ void processSerialCommand(char* cmdBuffer) {
     if (strcmp(command, "LOAD") == 0) {
         if (arg1 != NULL) {
             int profileNum = atoi(arg1) - 1;
-            loadProfile(profileNum);
+            if (loadProfile(profileNum)) {
+                markSettingsChanged();
+            }
         } else {
             Serial.println(F("ERROR: LOAD requires profile number (1-5)"));
         }
@@ -1068,6 +1462,7 @@ void processSerialCommand(char* cmdBuffer) {
             if (val >= 1 && val <= 100) {
                 currentProfile.brightness = val;
                 applyProfile();
+                markSettingsChanged();
                 Serial.print(F("Brightness: ")); Serial.println(val);
             } else {
                 Serial.println(F("ERROR: Brightness must be 1-100"));
@@ -1083,6 +1478,7 @@ void processSerialCommand(char* cmdBuffer) {
             int val = atoi(arg1);
             if (val >= 1 && val <= 10) {
                 currentProfile.animSpeed = val;
+                markSettingsChanged();
                 Serial.print(F("DPL Speed: ")); Serial.println(val);
             } else {
                 Serial.println(F("ERROR: Speed must be 1-10"));
@@ -1098,6 +1494,7 @@ void processSerialCommand(char* cmdBuffer) {
             int val = atoi(arg1);
             if (val >= 1 && val <= 10) {
                 currentProfile.cbiSpeed = val;
+                markSettingsChanged();
                 Serial.print(F("CBI Speed: ")); Serial.println(val);
             } else {
                 Serial.println(F("ERROR: CBI Speed must be 1-10"));
@@ -1110,16 +1507,29 @@ void processSerialCommand(char* cmdBuffer) {
     
     if (strcmp(command, "PERSONALITY") == 0) {
         if (arg1 != NULL) {
-            int val = atoi(arg1);
+            int8_t val = -1;
+            if (strcmp(arg1, "NORMAL") == 0) val = NORMAL;
+            else if (strcmp(arg1, "HAPPY") == 0) val = HAPPY;
+            else if (strcmp(arg1, "GRUMPY") == 0) val = GRUMPY;
+            else if (strcmp(arg1, "EXCITED") == 0) val = EXCITED;
+            else if (strcmp(arg1, "SLEEPY") == 0) val = SLEEPY;
+            else if (arg1[0] >= '0' && arg1[0] <= '9') {
+                int parsed = atoi(arg1);
+                if (parsed >= 0 && parsed < PERS_COUNT) {
+                    val = parsed;
+                }
+            }
+
             if (val >= 0 && val < PERS_COUNT) {
                 currentProfile.personality = val;
                 applyProfile();
+                markSettingsChanged();
                 Serial.println(F("Personality updated"));
             } else {
-                Serial.println(F("ERROR: Personality must be 0-4"));
+                Serial.println(F("ERROR: Personality must be 0-4 or name"));
             }
         } else {
-            Serial.println(F("ERROR: PERSONALITY requires value (0-4)"));
+            Serial.println(F("ERROR: PERSONALITY requires value (0-4 or name)"));
         }
         return;
     }
@@ -1148,6 +1558,7 @@ void processSerialCommand(char* cmdBuffer) {
             if (newScheme != -1) {
                 currentProfile.colorScheme = newScheme;
                 applyProfile();
+                markSettingsChanged();
                 Serial.println(F("Scheme updated"));
             } else {
                 Serial.println(F("ERROR: Invalid scheme. Type HELP for list"));
@@ -1163,9 +1574,20 @@ void processSerialCommand(char* cmdBuffer) {
             char* arg2 = strtok(NULL, " ");
             char* arg3 = strtok(NULL, " ");
             char* arg4 = strtok(NULL, " ");
-            
+            uint8_t section = atoi(arg1);
+            uint8_t r = 0, g = 0, b = 0;
+            bool validColor = false;
+
             if (arg2 && arg3 && arg4) {
-                uint8_t section = atoi(arg1);
+                r = atoi(arg2);
+                g = atoi(arg3);
+                b = atoi(arg4);
+                validColor = true;
+            } else if (arg2 && !arg3 && parseHexRgb(arg2, r, g, b)) {
+                validColor = true;
+            }
+
+            if (validColor) {
                 if (section < SEC_COUNT) {
                     // Seed customColors from whatever is currently on screen
                     // before switching to CUSTOM, so sections that have never
@@ -1175,18 +1597,19 @@ void processSerialCommand(char* cmdBuffer) {
                     if (currentProfile.colorScheme != CUSTOM) {
                         memcpy(currentProfile.customColors, colorTable, sizeof(currentProfile.customColors));
                     }
-                    currentProfile.customColors[section] = CRGB(atoi(arg2), atoi(arg3), atoi(arg4));
+                    currentProfile.customColors[section] = CRGB(r, g, b);
                     currentProfile.colorScheme = CUSTOM;
                     applyProfile();
+                    markSettingsChanged();
                     Serial.println(F("Custom color set"));
                 } else {
                     Serial.println(F("ERROR: Invalid section"));
                 }
             } else {
-                Serial.println(F("ERROR: COLOR requires: section(0-12) R(0-255) G(0-255) B(0-255)"));
+                Serial.println(F("ERROR: COLOR requires: section(0-12) R G B or RRGGBB"));
             }
         } else {
-            Serial.println(F("ERROR: COLOR requires: section(0-12) R(0-255) G(0-255) B(0-255)"));
+            Serial.println(F("ERROR: COLOR requires: section(0-12) R G B or RRGGBB"));
         }
         return;
     }
@@ -1195,9 +1618,11 @@ void processSerialCommand(char* cmdBuffer) {
         if (arg1 != NULL) {
             if (strcmp(arg1, "ON") == 0) {
                 currentProfile.sequenceMode = true;
+                markSettingsChanged();
                 Serial.println(F("Sequence: ON"));
             } else if (strcmp(arg1, "OFF") == 0) {
                 currentProfile.sequenceMode = false;
+                markSettingsChanged();
                 Serial.println(F("Sequence: OFF"));
             } else {
                 Serial.println(F("ERROR: Use ON or OFF"));
@@ -1214,11 +1639,13 @@ void processSerialCommand(char* cmdBuffer) {
                 currentProfile.voltageMonitorEnabled = true;
                 sysConfig.monitorVccEnabled = true;
                 saveSystemConfig();
+                markSettingsChanged();
                 Serial.println(F("Voltage Monitor: ON"));
             } else if (strcmp(arg1, "OFF") == 0) {
                 currentProfile.voltageMonitorEnabled = false;
                 sysConfig.monitorVccEnabled = false;
                 saveSystemConfig();
+                markSettingsChanged();
                 Serial.println(F("Voltage Monitor: OFF"));
             } else {
                 Serial.println(F("ERROR: Use ON or OFF"));
@@ -1235,11 +1662,13 @@ void processSerialCommand(char* cmdBuffer) {
                 currentProfile.voltageMonitorEnabled = true;
                 sysConfig.monitorVccEnabled = true;
                 saveSystemConfig();
+                markSettingsChanged();
                 Serial.println(F("OK"));
             } else if (strcmp(arg1, "0") == 0 || strcmp(arg1, "OFF") == 0) {
                 currentProfile.voltageMonitorEnabled = false;
                 sysConfig.monitorVccEnabled = false;
                 saveSystemConfig();
+                markSettingsChanged();
                 Serial.println(F("OK"));
             } else {
                 Serial.println(F("ERROR: VM requires 0 or 1"));
@@ -1261,6 +1690,7 @@ void processSerialCommand(char* cmdBuffer) {
                 sysConfig.limitGreen = atof(arg3);
                 sysConfig.limitCharge = atof(arg4);
                 saveSystemConfig();
+                markSettingsChanged();
                 Serial.println(F("OK"));
             } else {
                 Serial.println(F("ERROR: VL requires RED YELLOW GREEN CHARGE"));
@@ -1278,6 +1708,7 @@ void processSerialCommand(char* cmdBuffer) {
                 sysConfig.voltageR1 = atof(arg1);
                 sysConfig.voltageR2 = atof(arg2);
                 saveSystemConfig();
+                markSettingsChanged();
                 Serial.println(F("OK"));
             } else {
                 Serial.println(F("ERROR: RR requires R1 R2"));
@@ -1346,6 +1777,7 @@ void processSerialCommand(char* cmdBuffer) {
             int val = atoi(arg1);
             if (val >= 0 && val <= 3) {
                 currentProfile.ldplMode = val;
+                markSettingsChanged();
                 Serial.println(F("LDPL mode updated"));
             } else {
                 Serial.println(F("ERROR: LDPLMODE must be 0-3"));
@@ -1361,6 +1793,7 @@ void processSerialCommand(char* cmdBuffer) {
             int val = atoi(arg1);
             if (val >= 0 && val <= 6) {
                 currentProfile.cbiMode = val;
+                markSettingsChanged();
                 Serial.println(F("CBI mode updated"));
             } else {
                 Serial.println(F("ERROR: CBIMODE must be 0-6"));
@@ -1376,6 +1809,7 @@ void processSerialCommand(char* cmdBuffer) {
             int val = atoi(arg1);
             if (val >= 0 && val <= 7) {
                 currentProfile.cslMode = val;
+                markSettingsChanged();
                 Serial.println(F("CSL mode updated"));
             } else {
                 Serial.println(F("ERROR: CSLMODE must be 0-7"));
@@ -1391,6 +1825,7 @@ void processSerialCommand(char* cmdBuffer) {
             int val = atoi(arg1);
             if (val >= 1 && val <= 10) {
                 currentProfile.cslSpeed = val;
+                markSettingsChanged();
                 Serial.println(F("CSL speed updated"));
             } else {
                 Serial.println(F("ERROR: CSLSPEED must be 1-10"));
@@ -1406,6 +1841,7 @@ void processSerialCommand(char* cmdBuffer) {
             int val = atoi(arg1);
             if (val >= 1 && val <= 100) {
                 currentProfile.cslBrightness = val;
+                markSettingsChanged();
                 Serial.println(F("CSL brightness updated"));
             } else {
                 Serial.println(F("ERROR: CSLBRIGHTNESS must be 1-100"));
@@ -1420,9 +1856,11 @@ void processSerialCommand(char* cmdBuffer) {
         if (arg1 != NULL) {
             if (strcmp(arg1, "SPLIT") == 0) {
                 currentProfile.bargraphSplit = true;
+                markSettingsChanged();
                 Serial.println(F("Bargraph: Split"));
             } else if (strcmp(arg1, "CLASSIC") == 0) {
                 currentProfile.bargraphSplit = false;
+                markSettingsChanged();
                 Serial.println(F("Bargraph: Classic"));
             } else {
                 Serial.println(F("ERROR: Use SPLIT or CLASSIC"));
@@ -1438,6 +1876,7 @@ void processSerialCommand(char* cmdBuffer) {
             int mode = atoi(arg1);
             if (mode >= 0 && mode < TOPBLOCKS_MODE_COUNT) {
                 currentProfile.topBlocksMode = mode;
+                markSettingsChanged();
                 Serial.print(F("Top Blocks mode: "));
                 Serial.println(mode);
             } else {
@@ -1454,6 +1893,8 @@ void processSerialCommand(char* cmdBuffer) {
         blackoutCBI = true;
         blackoutLDPL = true;
         blackoutRest = true;
+        blackoutCSL = true;
+        markSettingsChanged();
         Serial.println(F("All panels off"));
         return;
     }
@@ -1462,30 +1903,38 @@ void processSerialCommand(char* cmdBuffer) {
         blackoutCBI = false;
         blackoutLDPL = false;
         blackoutRest = false;
+        blackoutCSL = false;
+        markSettingsChanged();
         Serial.println(F("All panels on"));
         return;
     }
 
     if (strcmp(command, "CBIOFF") == 0) {
         blackoutCBI = true;
+        markSettingsChanged();
         Serial.println(F("CBI off"));
         return;
     }
 
     if (strcmp(command, "CBION") == 0) {
         blackoutCBI = false;
+        markSettingsChanged();
         Serial.println(F("CBI on"));
         return;
     }
 
     if (strcmp(command, "DPOFF") == 0) {
         blackoutRest = true;
+        blackoutCSL = true;
+        markSettingsChanged();
         Serial.println(F("Data panel off"));
         return;
     }
 
     if (strcmp(command, "DPON") == 0) {
         blackoutRest = false;
+        blackoutCSL = false;
+        markSettingsChanged();
         Serial.println(F("Data panel on"));
         return;
     }
@@ -1495,6 +1944,7 @@ void processSerialCommand(char* cmdBuffer) {
         int mode = command[1] - '0';
         if (mode >= 0 && mode <= 3) {
             currentProfile.ldplMode = mode;
+            markSettingsChanged();
             Serial.print(F("LDPL Mode: ")); Serial.println(mode);
             return;
         }
@@ -1504,6 +1954,7 @@ void processSerialCommand(char* cmdBuffer) {
         int mode = command[1] - '0';
         if (mode >= 0 && mode <= 6) {
             currentProfile.cbiMode = mode;
+            markSettingsChanged();
             Serial.print(F("CBI Mode: ")); Serial.println(mode);
             return;
         }
@@ -1514,6 +1965,7 @@ void processSerialCommand(char* cmdBuffer) {
         if (pers >= 0 && pers < PERS_COUNT) {
             currentProfile.personality = pers;
             applyProfile();
+            markSettingsChanged();
             Serial.print(F("Personality: ")); Serial.println(pers);
             return;
         }
@@ -1524,6 +1976,7 @@ void processSerialCommand(char* cmdBuffer) {
         if (scheme >= 0 && scheme < SCHEME_COUNT) {
             currentProfile.colorScheme = scheme;
             applyProfile();
+            markSettingsChanged();
             Serial.print(F("Scheme: ")); Serial.println(scheme);
             return;
         }
@@ -1694,7 +2147,7 @@ void updateRedLEDs() {
 
 void updateVuMeter() {
     if (currentProfile.colorScheme == PINK) {
-        const TProgmemRGBPalette16 pinkPalette_p PROGMEM = {
+        static const TProgmemRGBPalette16 pinkPalette_p PROGMEM = {
             CRGB::DeepPink, CRGB::HotPink, CRGB::HotPink, CRGB::White,
             CRGB::HotPink, CRGB::DeepPink, CRGB::Red, CRGB::DeepPink,
             CRGB::DeepPink, CRGB::HotPink, CRGB::White, CRGB::White,
@@ -1722,9 +2175,7 @@ void updateVuMeter() {
 // CBI Panel Functions
 // ============================================================================
 void getVCC() {
-    int rawValue = analogRead(ANALOG_INPUT);
-    float vout = (rawValue * ADC_REFERENCE_VOLTAGE) / ADC_MAX_VALUE;
-    float vin = vout / (sysConfig.voltageR2 / (sysConfig.voltageR1 + sysConfig.voltageR2));
+    float vin = readBatteryVolts();
     
     leds_f[20] = (vin >= sysConfig.limitGreen) ? CRGB::Green : CRGB::Black;
     leds_f[21] = (vin < sysConfig.limitGreen && vin >= sysConfig.limitYellow) ? CRGB::Yellow : CRGB::Black;
@@ -2012,44 +2463,83 @@ void startupSequence() {
 // Setup Function
 // ============================================================================
 void setup() {
+    // 1. Pre-drive all 7 LED data pins LOW immediately so no strip floats
+    // before RMT takes ownership.
+    static const int kLedPins[] = {
+        DATA_PIN_A, DATA_PIN_B, DATA_PIN_C, DATA_PIN_D,
+        DATA_PIN_E, DATA_PIN_F, DATA_PIN_G
+    };
+    esp32s3RmtPreinitPins(kLedPins, sizeof(kLedPins) / sizeof(kLedPins[0]));
+
     Serial.begin(SERIAL_BAUD);
+
+    // 2. Register all 7 strips using the time-multiplexed native RMT5 driver
+    // (one TX channel shared across all strips, internal SRAM TX buffer,
+    // bounded timeout). Uses GRB directly — the old GBR workaround existed
+    // only because FastLED's I2S driver.h hardcoded #define COLOR_ORDER_RBG.
+    static Esp32S3RmtController<DATA_PIN_A, GRB> ctrlA;
+    static Esp32S3RmtController<DATA_PIN_B, GRB> ctrlB;
+    static Esp32S3RmtController<DATA_PIN_C, GRB> ctrlC;
+    static Esp32S3RmtController<DATA_PIN_D, GRB> ctrlD;
+    static Esp32S3RmtController<DATA_PIN_E, GRB> ctrlE;
+    static Esp32S3RmtController<DATA_PIN_F, GRB> ctrlF;
+    static Esp32S3RmtController<DATA_PIN_G, GRB> ctrlG;
+    FastLED.addLeds(&ctrlA, leds_a, NUM_LEDS_A);
+    FastLED.addLeds(&ctrlB, leds_b, NUM_LEDS_B);
+    FastLED.addLeds(&ctrlC, leds_c, NUM_LEDS_C);
+    FastLED.addLeds(&ctrlD, leds_d, NUM_LEDS_D);
+    FastLED.addLeds(&ctrlE, leds_e, NUM_LEDS_E);
+    FastLED.addLeds(&ctrlF, leds_f, NUM_LEDS_F);
+    FastLED.addLeds(&ctrlG, leds_g, NUM_LEDS_G);
+    set_max_power_in_volts_and_milliamps(5, 4000);
+    FastLED.clear();
+    FastLED.show();
+
     delay(100);
-    
+
+    gBootResetReason = esp_reset_reason();
     Serial.println(F("\n============================================"));
     Serial.print(F("RGB DPL Controller v"));
     Serial.println(VERSION);
+    Serial.print(F("Reset reason: "));
+    Serial.println(resetReasonString(gBootResetReason));
     Serial.println(F("============================================"));
-    
+
     // Configure voltage monitor thresholds
     GREEN_VCC = DEFAULT_LIMIT_GREEN;
     YELLOW_VCC = DEFAULT_LIMIT_YELLOW;
     RED_VCC = DEFAULT_LIMIT_RED;
     Serial.println(F("Voltage monitor defaults: 12V / 100k-10k"));
     
-    // Initialize watchdog timer
+    // Initialize/reconfigure watchdog timer (Arduino-ESP32 3.x pre-inits TWDT at 5 s)
     Serial.println(F("Enabling watchdog timer..."));
     #if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
-    // New API for ESP32 Arduino Core 3.x
     esp_task_wdt_config_t wdt_config = {
         .timeout_ms = WDT_TIMEOUT * 1000,
         .idle_core_mask = (1 << portNUM_PROCESSORS) - 1,
         .trigger_panic = true
     };
-    esp_task_wdt_init(&wdt_config);
-    esp_task_wdt_add(NULL);
+    esp_err_t wdtErr = esp_task_wdt_init(&wdt_config);
+    if (wdtErr == ESP_ERR_INVALID_STATE) {
+        wdtErr = esp_task_wdt_reconfigure(&wdt_config);
+    }
+    if (wdtErr != ESP_OK) {
+        Serial.printf("WARNING: TWDT config returned %d\n", wdtErr);
+    }
+    esp_err_t addErr = esp_task_wdt_add(NULL);
+    if (addErr != ESP_OK && addErr != ESP_ERR_INVALID_STATE) {
+        Serial.printf("WARNING: TWDT add returned %d\n", addErr);
+    }
     #else
-    // Old API for ESP32 Arduino Core 2.x
     esp_task_wdt_init(WDT_TIMEOUT, true);
     esp_task_wdt_add(NULL);
     #endif
     
-    // Initialize EEPROM
+    // Initialize EEPROM (continue with RAM defaults if unavailable — never hang)
     Serial.println(F("Initializing EEPROM..."));
-    if (!EEPROM.begin(EEPROM_SIZE)) {
-        Serial.println(F("ERROR: EEPROM initialization failed!"));
-        while(1) {
-            delay(1000);
-        }
+    eepromReady = EEPROM.begin(EEPROM_SIZE);
+    if (!eepromReady) {
+        Serial.println(F("ERROR: EEPROM initialization failed! Running with RAM defaults."));
     }
     
     // Configure GPIO
@@ -2061,50 +2551,35 @@ void setup() {
     Wire.begin(0x20);
     Wire.onReceive(i2cReceiveEvent);
     
-    // Initialize FastLED
-    Serial.println(F("Initializing LED strips..."));
-    delay(100);
-    
-    // WS2812B chipset name (not WS2811) is required here: FastLED's ESP32-S3
-    // I2S/LCD_CAM parallel driver (FASTLED_USES_ESP32S3_I2S, see platformio.ini)
-    // only hooks into the WS2812/WS2812B/NEOPIXEL controller class. WS2811 goes
-    // through a separate code path that ignores that macro entirely and falls
-    // back to the RMT driver, which can't hold 7 channels on the S3 (only 4 TX
-    // channels exist). WS2811 and WS2812B share the same 800kHz protocol family
-    // so this is a like-for-like timing swap, not a different chipset.
-    // Every strip on this build swaps R/B relative to FastLED's GRB default —
-    // confirmed with a COLOR <section> <r> <g> <b> primary-color test on all
-    // 13 sections (every strip A-G). GBR compensates.
-    FastLED.addLeds<WS2812B, DATA_PIN_A, GBR>(leds_a, NUM_LEDS_A);
-    FastLED.addLeds<WS2812B, DATA_PIN_B, GBR>(leds_b, NUM_LEDS_B);
-    FastLED.addLeds<WS2812B, DATA_PIN_C, GBR>(leds_c, NUM_LEDS_C);
-    FastLED.addLeds<WS2812B, DATA_PIN_D, GBR>(leds_d, NUM_LEDS_D);
-    FastLED.addLeds<WS2812B, DATA_PIN_E, GBR>(leds_e, NUM_LEDS_E);
-    FastLED.addLeds<WS2812B, DATA_PIN_F, GBR>(leds_f, NUM_LEDS_F);
-    FastLED.addLeds<WS2812B, DATA_PIN_G, GBR>(leds_g, NUM_LEDS_G);
-
-    set_max_power_in_volts_and_milliamps(5, 4000);
-
-    // Drive a real (black) frame the moment the strips are addressable.
-    // Freshly powered WS2812B-style LEDs sit in an undefined state — often
-    // reading as solid white — until the first frame lands. Doing this here,
-    // before config load / WCB init, means that even if something later in
-    // setup() stalls, the strips are already dark instead of stuck showing
-    // that power-on glitch.
-    FastLED.clear();
-    FastLED.show();
-
     // Load configuration
     Serial.println(F("Loading configuration..."));
     Serial.flush();
-    if (!loadSystemConfig()) {
-        Serial.println(F("WARNING: System config load failed"));
+    if (eepromReady) {
+        if (!loadSystemConfig()) {
+            Serial.println(F("WARNING: System config load failed"));
+        }
+    } else {
+        sysConfig.defaultProfile = 0;
+        sysConfig.bootCount = 0;
+        sysConfig.voltageR1 = DEFAULT_VOLTAGE_R1;
+        sysConfig.voltageR2 = DEFAULT_VOLTAGE_R2;
+        sysConfig.limitRed = DEFAULT_LIMIT_RED;
+        sysConfig.limitYellow = DEFAULT_LIMIT_YELLOW;
+        sysConfig.limitGreen = DEFAULT_LIMIT_GREEN;
+        sysConfig.limitCharge = DEFAULT_LIMIT_CHARGE;
+        sysConfig.monitorVccEnabled = false;
+        sysConfig.wcbEnabled = false;
+        sysConfig.wcbOct2 = 0;
+        sysConfig.wcbOct3 = 0;
+        sysConfig.wcbPassword[0] = '\0';
+        sysConfig.wcbQuantity = 0;
+        sysConfig.wcbDeviceID = 0;
     }
     
     Serial.print(F("Boot count: "));
     Serial.println(sysConfig.bootCount);
     
-    if (sysConfig.defaultProfile > 0 && sysConfig.defaultProfile <= 5) {
+    if (eepromReady && sysConfig.defaultProfile > 0 && sysConfig.defaultProfile <= 5) {
         Serial.print(F("Loading default profile "));
         Serial.println(sysConfig.defaultProfile);
         if (!loadProfile(sysConfig.defaultProfile - 1)) {
@@ -2118,6 +2593,9 @@ void setup() {
 
     currentProfile.voltageMonitorEnabled = sysConfig.monitorVccEnabled;
 
+    // Create WCB RX queue before starting WCB_Client so early callbacks never drop
+    wcbRxQueue = xQueueCreate(WCB_RX_QUEUE_DEPTH, sizeof(WcbRxItem));
+
     // Initialize WCB networking (if configured)
     if (sysConfig.wcbEnabled) {
         Serial.println(F("Starting WCB client..."));
@@ -2126,17 +2604,44 @@ void setup() {
                                    sysConfig.wcbQuantity, sysConfig.wcbDeviceID, onWcbCommand);
         if (wcbClient->begin()) {
             wcbClient->setIdentity("RGB-DPL", VERSION);
+            if (sysConfig.wcbDeviceID != WCB_SPECIAL_ID) {
+                wcbClient->enableSpecialPeer();
+            }
             Serial.println(F("WCB client online"));
         } else {
             Serial.println(F("ERROR: WCB client failed to start"));
         }
     }
 
+    // Initialize CapabilitiesAPI (CAPI)
+    static const capabilities::BoardDescription capiDesc = {
+        CAPI_BOARD_ID,
+        CAPI_BOARD_NAME,
+        CAPI_BOARD_TYPE,
+        VERSION BUILD_FIRMWARE_SUFFIX,
+        BUILD_FIRMWARE_DATE,
+        CAPI_DESCRIPTION,
+        0,
+        CAPI_COMMAND_PREFIXES,
+    };
+    static capabilities::Board boardInstance(capiDesc, nullptr, &dplCommands,
+                                             static_cast<uint16_t>(esp_random() & 0xFFFF));
+    boardInstance.setSystemHandler(&dplSystem);
+    boardInstance.setLightHandler(&dplLights);
+    boardInstance.setTelemHandler(&dplTelem);
+    boardInstance.setParamHandler(&dplParams);
+    boardInstance.setCommandPrefixFlags(CAPI_COMMAND_PREFIX_FLAGS);
+    static capabilities::BoardLink linkInstance(boardInstance, capiSink);
+    capiBoard = &boardInstance;
+    capiLink = &linkInstance;
+
     // Boot dark — no self-test flash. Panels stay off until a command is
     // received (see blackoutCBI/blackoutLDPL/blackoutRest and the wake check
     // in processSerialCommand).
     FastLED.clear();
     FastLED.show();
+    wasAllDark = true;
+    lastLedShowMs = millis();
 
     // System ready
     Serial.println(F("\n============================================"));
@@ -2156,9 +2661,29 @@ void loop() {
     // Feed watchdog
     esp_task_wdt_reset();
 
-    // Drive WCB heartbeats/offline-detection every iteration, regardless of
-    // what else loop() does below (config mode, waiting for serial, etc.)
+    // Drive WCB heartbeats/offline-detection and CAPI replies every iteration
     if (wcbClient) wcbClient->update();
+    if (capiLink) capiLink->poll();
+
+    // Deferred reboot requested via CAPI SYS,REBOOT (lets OK reply flush first)
+    if (pendingReboot && static_cast<int32_t>(millis() - rebootAtMs) >= 0) {
+        Serial.flush();
+        delay(20);
+        ESP.restart();
+    }
+
+    // Drain WCB RX queue (CAPI frames bypass CLI dispatch and never wake panels)
+    if (wcbRxQueue != nullptr) {
+        WcbRxItem item;
+        while (xQueueReceive(wcbRxQueue, &item, 0) == pdTRUE) {
+            if (isCapiLine(item.command)) {
+                if (capiLink) capiLink->handle(item.command, item.senderID);
+            } else {
+                Serial.printf("[WCB] Command from WCB%d: %s\n", item.senderID, item.command);
+                processSerialCommand(item.command);
+            }
+        }
+    }
 
     // === Serial Input Handling ===
     if (Serial.available() > 0) {
@@ -2168,17 +2693,18 @@ void loop() {
         while (Serial.available() > 0) {
             char inChar = Serial.read();
             
-            if (inChar == '\n') {
+            if (inChar == '\n' || inChar == '\r') {
                 if (serialBufferPos > 0) {
                     serialBuffer[serialBufferPos] = '\0';
-                    processSerialCommand(serialBuffer);
+                    if (isCapiLine(serialBuffer)) {
+                        if (capiLink) capiLink->handle(serialBuffer, kCapiSerialOrigin);
+                    } else {
+                        processSerialCommand(serialBuffer);
+                    }
                 }
                 serialBufferPos = 0;
                 memset(serialBuffer, 0, sizeof(serialBuffer));
                 isWaitingForCommand = false;
-            }
-            else if (inChar == '\r') {
-                // Ignore carriage return
             }
             else if (inChar >= 32 && inChar < 127) {
                 if (serialBufferPos < SERIAL_BUFFER_SIZE - 1) {
@@ -2220,22 +2746,6 @@ void loop() {
             processI2CCommand();
         }
 
-        // Process WCB commands (with critical section protection)
-        bool localWcbCommandReady = false;
-        static char localWcbCommand[SERIAL_BUFFER_SIZE];
-        portENTER_CRITICAL(&wcbMux);
-        if (wcbCommandPending) {
-            strncpy(localWcbCommand, wcbCommandBuffer, sizeof(localWcbCommand) - 1);
-            localWcbCommand[sizeof(localWcbCommand) - 1] = '\0';
-            localWcbCommandReady = true;
-            wcbCommandPending = false;
-        }
-        portEXIT_CRITICAL(&wcbMux);
-
-        if (localWcbCommandReady) {
-            processSerialCommand(localWcbCommand);
-        }
-
         // Config mode takes priority
         if (configMode) {
             handleConfigMode();
@@ -2248,72 +2758,91 @@ void loop() {
             currentProfile.ldplMode = (currentProfile.ldplMode + 1) % 4;
             currentProfile.cslMode = (currentProfile.cslMode % 7) + 1;
         }
-        
-        // Calculate speed multipliers from personality
-        int8_t persParams[4];
-        memcpy_P(persParams, PERSONALITY_PARAMS[currentProfile.personality], sizeof(persParams));
-        float globalSpeedMult = (persParams[0] / 10.0f) * (currentProfile.animSpeed / 5.0f);
-        float cbiSpeedMult = (persParams[0] / 10.0f) * (currentProfile.cbiSpeed / 5.0f);
-        
-        // Update timer intervals
-        topBlockTimer.setInterval(TOPBLOCK_BASE_INTERVAL / globalSpeedMult);
-        blueTimer.setInterval(BLUE_BASE_INTERVAL / globalSpeedMult);
-        bargraphTimer.setInterval(BARGRAPH_BASE_INTERVAL / globalSpeedMult);
-        bottomTimer.setInterval(BOTTOM_BASE_INTERVAL / globalSpeedMult);
-        redTimer.setInterval(RED_BASE_INTERVAL / globalSpeedMult);
-        
-        uint32_t cbiInterval = (currentProfile.cbiMode == 1) ? 
-                               (CBI_ESB_INTERVAL / cbiSpeedMult) : 
-                               (CBI_BASE_INTERVAL / cbiSpeedMult);
-        cbiTimer.setInterval(cbiInterval);
-        cslTimer.setInterval(map(currentProfile.cslSpeed, 1, 10, 240, 20));
-        
-        // === Left Door Panels ===
-        if (blackoutRest) {
-            fill_solid(leds_a, NUM_LEDS_A, CRGB::Black);
-            fill_solid(leds_b, NUM_LEDS_B, CRGB::Black);
-            fill_solid(leds_c, NUM_LEDS_C, CRGB::Black);
-            fill_solid(leds_d, NUM_LEDS_D, CRGB::Black);
-        } else if (digitalRead(LEFT_DOOR_PIN) == LOW) {
-            if (topBlockTimer.ready()) updateTopBlocks();
-            if (blueTimer.ready()) updateBlueLEDs();
-            if (bargraphTimer.ready()) updateBargraph();
-            if (bottomTimer.ready()) updateBottomLEDs();
-            if (redTimer.ready()) updateRedLEDs();
-            updateVuMeter();
-        } else {
-            // Door closed - turn off panels
-            fill_solid(leds_a, NUM_LEDS_A, CRGB::Black);
-            fill_solid(leds_b, NUM_LEDS_B, CRGB::Black);
-            fill_solid(leds_c, NUM_LEDS_C, CRGB::Black);
-            fill_solid(leds_d, NUM_LEDS_D, CRGB::Black);
-        }
-        
-        // === Right Door Panel (CBI) ===
-        if (blackoutCBI) {
-            fill_solid(leds_f, NUM_LEDS_F, CRGB::Black);
-        } else if (digitalRead(RIGHT_DOOR_PIN) == LOW) {
-            if (cbiTimer.ready()) {
-                updateCBILEDs();
+
+        // Determine if all panels are currently dark
+        bool leftDoorActive = !blackoutRest && (digitalRead(LEFT_DOOR_PIN) == LOW);
+        bool cbiActive = !blackoutCBI && (digitalRead(RIGHT_DOOR_PIN) == LOW);
+        bool ldplActive = !blackoutLDPL;
+        bool cslActive = !blackoutCSL;
+        bool allDark = !leftDoorActive && !cbiActive && !ldplActive && !cslActive;
+
+        uint32_t nowMs = millis();
+        bool shouldShow = false;
+        if (allDark) {
+            if (!wasAllDark || (nowMs - lastLedShowMs) >= LED_DARK_REFRESH_MS) {
+                shouldShow = true;
             }
         } else {
-            fill_solid(leds_f, NUM_LEDS_F, CRGB::Black);
+            if (wasAllDark || (nowMs - lastLedShowMs) >= LED_FRAME_INTERVAL_MS) {
+                shouldShow = true;
+            }
         }
 
-        // === LDPL and CSL (always active) ===
-        if (blackoutLDPL) {
-            fill_solid(leds_e, NUM_LEDS_E, CRGB::Black);
-        } else {
-            updateLDPL();
+        if (shouldShow) {
+            // Calculate speed multipliers from personality
+            int8_t persParams[4];
+            memcpy_P(persParams, PERSONALITY_PARAMS[currentProfile.personality], sizeof(persParams));
+            float globalSpeedMult = (persParams[0] / 10.0f) * (currentProfile.animSpeed / 5.0f);
+            float cbiSpeedMult = (persParams[0] / 10.0f) * (currentProfile.cbiSpeed / 5.0f);
+            if (globalSpeedMult < 0.05f) globalSpeedMult = 0.05f;
+            if (cbiSpeedMult < 0.05f) cbiSpeedMult = 0.05f;
+            
+            // Update timer intervals
+            topBlockTimer.setInterval(TOPBLOCK_BASE_INTERVAL / globalSpeedMult);
+            blueTimer.setInterval(BLUE_BASE_INTERVAL / globalSpeedMult);
+            bargraphTimer.setInterval(BARGRAPH_BASE_INTERVAL / globalSpeedMult);
+            bottomTimer.setInterval(BOTTOM_BASE_INTERVAL / globalSpeedMult);
+            redTimer.setInterval(RED_BASE_INTERVAL / globalSpeedMult);
+            
+            uint32_t cbiInterval = (currentProfile.cbiMode == 1) ? 
+                                   (CBI_ESB_INTERVAL / cbiSpeedMult) : 
+                                   (CBI_BASE_INTERVAL / cbiSpeedMult);
+            cbiTimer.setInterval(cbiInterval);
+            cslTimer.setInterval(map(currentProfile.cslSpeed, 1, 10, 240, 20));
+            
+            // === Left Door Panels ===
+            if (leftDoorActive) {
+                if (topBlockTimer.ready()) updateTopBlocks();
+                if (blueTimer.ready()) updateBlueLEDs();
+                if (bargraphTimer.ready()) updateBargraph();
+                if (bottomTimer.ready()) updateBottomLEDs();
+                if (redTimer.ready()) updateRedLEDs();
+                updateVuMeter();
+            } else {
+                fill_solid(leds_a, NUM_LEDS_A, CRGB::Black);
+                fill_solid(leds_b, NUM_LEDS_B, CRGB::Black);
+                fill_solid(leds_c, NUM_LEDS_C, CRGB::Black);
+                fill_solid(leds_d, NUM_LEDS_D, CRGB::Black);
+            }
+            
+            // === Right Door Panel (CBI) ===
+            if (cbiActive) {
+                if (cbiTimer.ready()) {
+                    updateCBILEDs();
+                }
+            } else {
+                fill_solid(leds_f, NUM_LEDS_F, CRGB::Black);
+            }
+
+            // === LDPL and CSL (always active) ===
+            if (ldplActive) {
+                updateLDPL();
+            } else {
+                fill_solid(leds_e, NUM_LEDS_E, CRGB::Black);
+            }
+            if (cslActive) {
+                if (cslTimer.ready()) {
+                    updateCSL();
+                }
+            } else {
+                fill_solid(leds_g, NUM_LEDS_G, CRGB::Black);
+            }
+            
+            // Update LEDs
+            FastLED.show();
+            wasAllDark = allDark;
+            lastLedShowMs = nowMs;
         }
-        if (blackoutRest) {
-            fill_solid(leds_g, NUM_LEDS_G, CRGB::Black);
-        } else if (cslTimer.ready()) {
-            updateCSL();
-        }
-        
-        // Update LEDs
-        FastLED.show();
         
         // Global hue increment
         EVERY_N_MILLISECONDS(20) {
